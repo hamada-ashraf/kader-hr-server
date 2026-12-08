@@ -436,10 +436,10 @@
                 <td data-label="الموظف"><div class="emp"><div class="av ${avClass(r.employee.name)}">${initials(r.employee.name)}</div>
                   <div class="t"><b>${r.employee.name}</b><span>${r.employee.code} · ${r.employee.dept}</span></div></div></td>
                 <td data-label="النوع"><span class="chip ${r.kind === 'overtime' ? 'c-amber' : 'c-gray'}">${REQ_KIND[r.kind] || r.kind}</span></td>
-                <td data-label="التاريخ"><span class="tnum">${r.workDate}</span></td>
+                <td data-label="التاريخ"><span class="tnum">${r.workDate}</span>${r.createdAtAr ? `<div class="hint" style="font-size:10.5px">اتبعت ${r.createdAtAr}</div>` : ''}</td>
                 <td data-label="التفاصيل">${r.kind === 'overtime' ? `<b class="num">${r.minutes}</b> دقيقة` : ''}${r.note ? `<div class="hint" style="font-size:10.5px">${r.note}</div>` : ''}</td>
                 <td data-label="الحالة">${st(r)}</td>
-                <td data-label="سبب القرار"><span class="hint" style="font-size:10.5px">${r.decisionReason || '—'}</span></td>
+                <td data-label="سبب القرار"><span class="hint" style="font-size:10.5px">${r.decisionReason || '—'}</span>${r.decidedAtAr ? `<div class="hint" style="font-size:10.5px">اتقرر ${r.decidedAtAr}</div>` : ''}</td>
                 <td data-label="" style="text-align:left"><span class="hint" style="font-size:10px">${r.status === 'pending' ? 'مراجعة ←' : 'عرض ←'}</span></td>
               </tr>`).join('')}
             </tbody>
@@ -458,10 +458,12 @@
     openDrawer('طلب — ' + r.employee.name, `
       <div class="fld"><label>النوع</label><div>${REQ_KIND[r.kind] || r.kind}</div></div>
       <div class="fld"><label>التاريخ</label><div class="tnum">${r.workDate}</div></div>
+      <div class="fld"><label>اتبعت</label><div class="tnum">${r.createdAtAr || '—'}</div></div>
       ${r.kind === 'overtime' ? `<div class="fld"><label>المدة</label><div class="tnum">${r.minutes} دقيقة</div></div>` : ''}
       ${r.note ? `<div class="fld"><label>الوصف</label><div>${r.note}</div></div>` : ''}
       <div class="fld"><label>الحالة</label><div>${(REQ_ST[r.status] || ['—'])[0]}${r.late ? ' — متأخر (أكثر من يوم بدون قرار)' : ''}</div></div>
       ${r.decisionReason ? `<div class="fld"><label>سبب القرار</label><div>${r.decisionReason}</div></div>` : ''}
+      ${r.decidedAtAr ? `<div class="fld"><label>اتقرر</label><div class="tnum">${r.decidedAtAr}</div></div>` : ''}
       ${canDecide ? `
         <div class="fld"><label>سبب القرار (مطلوب)</label><textarea class="inp" id="decReason" rows="3" placeholder="اكتب سبب الموافقة أو الرفض"></textarea></div>
         <div style="display:flex;gap:8px;margin-top:10px">

@@ -62,6 +62,15 @@ function hhmm(str) {
   return h * 60 + m;
 }
 
+/* ساعة بعينها من طابع ISO بتوقيت الشركة — مثال: 12:24 ص */
+function clockAr(iso) {
+  if (!iso) return null;
+  const d = new Date(iso);
+  if (isNaN(d.getTime())) return null;
+  const p = parts(d);
+  return timeStr(p.H * 60 + p.M);
+}
+
 function dateAr(isoDate) {
   const [y, m, d] = String(isoDate).split('-').map(Number);
   const dt = new Date(Date.UTC(y, m - 1, d));
@@ -104,6 +113,6 @@ function workdaysInMonth(y, m, untilDay) {
 
 module.exports = {
   TZ, parts, pad, workDate, minutesOfDay, isoNow,
-  timeStr, timeAr, ar, hhmm, dateAr, dateTimeAr,
+  timeStr, timeAr, ar, hhmm, dateAr, dateTimeAr, clockAr,
   periodOf, periodLabel, daysInMonth, workdaysInMonth, AR_DAYS, AR_MONTHS
 };

@@ -710,7 +710,9 @@ function publicRequest(row) {
     note: row.note,
     status: row.status,
     createdAt: row.created_at,
+    createdAtAr: T.clockAr(row.created_at),
     decidedAt: row.decided_at,
+    decidedAtAr: T.clockAr(row.decided_at),
     decidedBy: row.decided_by,
     decisionReason: row.decision_reason,
     late: lateRequest(row)

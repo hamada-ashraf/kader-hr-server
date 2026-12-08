@@ -305,8 +305,10 @@ function requestsBody({ employee, branch, now, requests, counts }) {
       </div>
       <div class="kd-rec-facts">
         ${r.kind === 'overtime' ? `<div class="kd-row"><span>المدة</span><b class="num">${r.minutes} دقيقة</b></div>` : ''}
+        <div class="kd-row"><span>اتبعت</span><b class="num">${esc(r.createdAtAr || '—')}</b></div>
         ${r.note ? `<div class="kd-row"><span>الوصف</span><b>${esc(r.note)}</b></div>` : ''}
         ${r.decisionReason ? `<div class="kd-row"><span>سبب القرار</span><b>${esc(r.decisionReason)}</b></div>` : ''}
+        ${r.decidedAtAr ? `<div class="kd-row"><span>اتقرر</span><b class="num">${esc(r.decidedAtAr)}</b></div>` : ''}
       </div>
     </div>`).join('') : '<div class="kd-empty">مفيش طلبات لسه.</div>';
 
