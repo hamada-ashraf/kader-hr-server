@@ -38,6 +38,24 @@ app.use((req, res, next) => {
   }
   next();
 });
+/* بصمة الملفات: كل نشر بيغيّرها، فالملف الجديد يوصل للمتصفح من غير ما حد يعمل تحديث يدوي */
+const ASSET_VER = (() => {
+  const h = crypto.createHash('sha256');
+  for (const f of ['public/js/admin.js', 'public/css/admin.css']) {
+    try { h.update(fs.readFileSync(path.join(ROOT, f))); } catch (e) { /* ملف مش موجود */ }
+  }
+  return h.digest('hex').slice(0, 10);
+})();
+
+/* صفحات الـ HTML من غير كاش أبداً */
+app.use((req, res, next) => {
+  if (!req.path.startsWith('/static') && !req.path.startsWith('/vendor')) {
+    res.setHeader('Cache-Control', 'no-store, no-cache, must-revalidate');
+    res.setHeader('Pragma', 'no-cache');
+  }
+  next();
+});
+
 app.use('/static', express.static(path.join(ROOT, 'public'), { maxAge: '1h' }));
 app.use('/vendor', express.static(path.join(ROOT, 'public/vendor'), { maxAge: '7d' }));
 
@@ -430,6 +448,64 @@ app.get('/api/employee/me', requireEmployee, (req, res) => {
   });
 });
 
+/* ---------- الأقسام ---------- */
+function ensureDepartments() {
+  const rows = db.prepare('SELECT DISTINCT dept FROM employees WHERE dept IS NOT NULL AND dept <> ?').all('');
+  const ins = db.prepare('INSERT INTO departments (name, active, created_at) VALUES (?,?,?) ON CONFLICT (name) DO NOTHING');
+  for (const r of rows) ins.run(r.dept, 1, new Date().toISOString());
+}
+
+app.get('/api/admin/departments', apiHr, (req, res) => {
+  const rows = db.prepare('SELECT * FROM departments ORDER BY active DESC, name').all();
+  const counts = db.prepare(`SELECT dept, COUNT(*)::int AS n FROM employees WHERE dept IS NOT NULL GROUP BY dept`).all();
+  const map = new Map(counts.map(c => [c.dept, c.n]));
+  res.json({
+    departments: rows.map(d => ({
+      id: d.id, name: d.name, active: !!d.active, employees: map.get(d.name) || 0
+    }))
+  });
+});
+
+app.post('/api/admin/departments', apiHr, (req, res) => {
+  const action = String(req.body.action || '').trim();
+  const name = String(req.body.name || '').trim().slice(0, 80);
+  const id = Number(req.body.id);
+  const nowIso = new Date().toISOString();
+
+  if (action === 'create') {
+    if (name.length < 2) return res.status(400).json({ error: 'bad_name', message: 'اسم القسم مطلوب' });
+    if (db.prepare('SELECT id FROM departments WHERE name = ?').get(name)) {
+      return res.status(409).json({ error: 'exists', message: 'القسم موجود بالفعل' });
+    }
+    const info = db.prepare('INSERT INTO departments (name, active, created_at) VALUES (?,?,?)').run(name, 1, nowIso);
+    audit('hr:' + req.auth.hr.phone, 'department.create', `id=${info.lastInsertRowid} name=${name}`);
+    return res.json({ ok: true, id: info.lastInsertRowid, name });
+  }
+
+  const dep = db.prepare('SELECT * FROM departments WHERE id = ?').get(id);
+  if (!dep) return res.status(404).json({ error: 'not_found', message: 'القسم مش موجود' });
+
+  if (action === 'rename') {
+    if (name.length < 2) return res.status(400).json({ error: 'bad_name', message: 'اسم القسم مطلوب' });
+    if (name !== dep.name && db.prepare('SELECT id FROM departments WHERE name = ?').get(name)) {
+      return res.status(409).json({ error: 'exists', message: 'فيه قسم تاني بالاسم ده' });
+    }
+    db.prepare('UPDATE departments SET name = ? WHERE id = ?').run(name, id);
+    db.prepare('UPDATE employees SET dept = ? WHERE dept = ?').run(name, dep.name);
+    audit('hr:' + req.auth.hr.phone, 'department.rename', `id=${id} ${dep.name} -> ${name}`);
+    return res.json({ ok: true });
+  }
+
+  if (action === 'deactivate' || action === 'activate') {
+    const active = action === 'activate' ? 1 : 0;
+    db.prepare('UPDATE departments SET active = ? WHERE id = ?').run(active, id);
+    audit('hr:' + req.auth.hr.phone, 'department.' + action, `id=${id} name=${dep.name}`);
+    return res.json({ ok: true });
+  }
+
+  return res.status(400).json({ error: 'bad_action' });
+});
+
 /* ---------- الإعدادات: الفروع ونطاق التسجيل وقواعد المرتبات ---------- */
 function isHm(v) {
   return /^([01]\d|2[0-3]):[0-5]\d$/.test(String(v || '')) ? String(v) : null;
@@ -534,7 +610,9 @@ app.get('/api/admin/employees', apiHr, (req, res) => {
                            ORDER BY e.code`).all();
   const branchesList = branches().map(b => ({ id: b.id, name: b.name, radius: b.radius_m }));
   const rule = payroll.activeRule();
+  const depts = db.prepare('SELECT name FROM departments WHERE active = 1 ORDER BY name').all().map(d => d.name);
   res.json({
+    departments: depts,
     employees: rows.map(r => ({
       id: r.id, code: r.code, name: r.name, dept: r.dept, title: r.title, phone: r.phone,
       shift: r.shift, basic: r.basic_salary,
@@ -567,6 +645,10 @@ app.post('/api/admin/employees', apiHr, (req, res) => {
     return res.status(400).json({ error: 'bad_branch', message: 'اختار الفرع' });
   }
   if (!shifts.includes(shift)) return res.status(400).json({ error: 'bad_shift', message: 'اختار الوردية' });
+  if (dept) {
+    const dep = db.prepare('SELECT * FROM departments WHERE name = ? AND active = 1').get(dept);
+    if (!dep) return res.status(400).json({ error: 'bad_dept', message: 'القسم مش موجود أو متوقف' });
+  }
   if (!Number.isFinite(basic) || basic < 1000 || basic > 1000000) {
     return res.status(400).json({ error: 'bad_salary', message: 'المرتب الأساسي لازم يكون بين ١٠٠٠ و١٠٠٠٠٠٠' });
   }
@@ -731,7 +813,7 @@ app.get('/media/attendance/:id', (req, res) => {
 app.get('/admin/login', (req, res) => {
   const s = auth.readSession(req);
   if (s && s.kind === 'hr') return res.redirect('/admin');
-  res.type('html').send(adminLoginPage({ company: company() }));
+  res.type('html').send(adminLoginPage({ company: company(), assetVersion: ASSET_VER }));
 });
 
 app.post('/api/admin/login', (req, res) => {
@@ -755,6 +837,7 @@ app.post('/api/admin/login', (req, res) => {
 
 app.get('/admin', requireHr, (req, res) => {
   res.type('html').send(adminPage({
+    assetVersion: ASSET_VER,
     company: company(),
     hr: req.auth.hr,
     serverNow: { iso: new Date().toISOString(), time: T.timeStr(T.minutesOfDay()), dateAr: T.dateTimeAr() }
@@ -1016,6 +1099,7 @@ app.use((err, req, res, next) => {
 
 /* ---------- التشغيل ---------- */
 const seedResult = seedLib.seed();
+ensureDepartments();
 payroll.ensureDefaultRule('startup');
 
 app.listen(PORT, HOST, () => {

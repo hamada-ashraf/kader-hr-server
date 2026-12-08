@@ -491,8 +491,9 @@
 
   /* ================= الإعدادات ================= */
   async function renderSettings() {
-    const d = await api('/api/admin/settings');
+    const [d, deps] = await Promise.all([api('/api/admin/settings'), api('/api/admin/departments')]);
     state.data.settings = d;
+    state.data.departments = deps.departments || [];
     const rule = d.rule;
     const R = rule.rules;
     const shifts = Object.keys(R.shiftStart || {});
@@ -515,6 +516,32 @@
                 <div class="fld" style="display:flex;align-items:flex-end"><button class="btn btn-primary" onclick="saveBranch('${b.id}')">حفظ الفرع</button></div>
               </div>
             </div>`).join('')}
+        </div>
+      </div>
+
+      <div class="card" style="margin-bottom:14px">
+        <div class="card-h"><h3>الأقسام</h3><div class="sub">${(deps.departments || []).filter(x => x.active).length} قسم شغال</div>
+          <div class="spacer"></div><span class="hint">القسم المتوقف مبيظهرش في اختيارات الموظف الجديد</span></div>
+        <div class="card-b">
+          <div style="display:flex;gap:8px;margin-bottom:12px">
+            <input class="inp" id="dep-new" placeholder="اسم قسم جديد" style="flex:1">
+            <button class="btn btn-primary" onclick="addDepartment()">إضافة قسم</button>
+          </div>
+          <div class="table-wrap"><table class="resp">
+            <thead><tr><th>القسم</th><th>الموظفون</th><th>الحالة</th><th></th></tr></thead>
+            <tbody>
+            ${(deps.departments || []).map(dp => `
+              <tr class="row">
+                <td data-label="القسم"><input class="inp" id="dep-${dp.id}-name" value="${dp.name}"></td>
+                <td data-label="الموظفون"><span class="num">${dp.employees}</span></td>
+                <td data-label="الحالة"><span class="chip ${dp.active ? 'c-ok' : 'c-gray'}"><span class="d"></span>${dp.active ? 'شغال' : 'متوقف'}</span></td>
+                <td data-label="" style="text-align:left;white-space:nowrap">
+                  <button class="btn" onclick="renameDepartment(${dp.id})">حفظ الاسم</button>
+                  <button class="btn" onclick="toggleDepartment(${dp.id}, ${dp.active ? 'false' : 'true'})">${dp.active ? 'إيقاف' : 'تفعيل'}</button>
+                </td>
+              </tr>`).join('')}
+            </tbody>
+          </table></div>
         </div>
       </div>
 
@@ -541,6 +568,54 @@
       </div>`;
     window.__shifts = shifts;
   }
+
+  window.addDepartment = async () => {
+    const el = document.getElementById('dep-new');
+    const name = (el ? el.value : '').trim();
+    if (name.length < 2) { toast('اكتب اسم القسم'); return; }
+    try {
+      await api('/api/admin/departments', {
+        method: 'POST',
+        headers: { 'content-type': 'application/json', 'x-kdr-request': '1' },
+        body: JSON.stringify({ action: 'create', name })
+      });
+      toast('تمت إضافة القسم');
+      await renderSettings();
+    } catch (e) {
+      toast('تعذر الإضافة: ' + e.message);
+    }
+  };
+
+  window.renameDepartment = async id => {
+    const el = document.getElementById('dep-' + id + '-name');
+    const name = (el ? el.value : '').trim();
+    if (name.length < 2) { toast('اكتب اسم القسم'); return; }
+    try {
+      await api('/api/admin/departments', {
+        method: 'POST',
+        headers: { 'content-type': 'application/json', 'x-kdr-request': '1' },
+        body: JSON.stringify({ action: 'rename', id, name })
+      });
+      toast('تم تعديل اسم القسم');
+      await renderSettings();
+    } catch (e) {
+      toast('تعذر التعديل: ' + e.message);
+    }
+  };
+
+  window.toggleDepartment = async (id, active) => {
+    try {
+      await api('/api/admin/departments', {
+        method: 'POST',
+        headers: { 'content-type': 'application/json', 'x-kdr-request': '1' },
+        body: JSON.stringify({ action: active ? 'activate' : 'deactivate', id })
+      });
+      toast(active ? 'تم تفعيل القسم' : 'تم إيقاف القسم');
+      await renderSettings();
+    } catch (e) {
+      toast('تعذر التنفيذ: ' + e.message);
+    }
+  };
 
   window.saveBranch = async id => {
     const val = k => (document.getElementById('br-' + id + '-' + k) || {}).value;
@@ -628,7 +703,9 @@
     openDrawer('إضافة موظف', `
       <div class="fld"><label>الاسم</label><input class="inp" id="ne-name" placeholder="الاسم الكامل"></div>
       <div class="fld"><label>رقم الموبايل (هو اللي بيدخل بيه)</label><input class="inp" id="ne-phone" type="tel" inputmode="tel" placeholder="01xxxxxxxxx"></div>
-      <div class="fld"><label>القسم</label><input class="inp" id="ne-dept" placeholder="المبيعات"></div>
+      <div class="fld"><label>القسم</label><select class="inp" id="ne-dept">
+        <option value="">بدون قسم</option>
+        ${(d.departments || []).map(x => `<option value="${x}">${x}</option>`).join('')}</select></div>
       <div class="fld"><label>المسمى الوظيفي</label><input class="inp" id="ne-title" placeholder="مندوب مبيعات"></div>
       <div class="fld"><label>الفرع</label><select class="inp" id="ne-branch">
         ${(d.branches || []).map(b => `<option value="${b.id}">${b.name}</option>`).join('')}</select></div>

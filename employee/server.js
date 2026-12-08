@@ -52,6 +52,14 @@ app.use((req, res, next) => {
   next();
 });
 
+/* صفحات HTML من غير كاش، والملفات ببصمة إصدار */
+app.use((req, res, next) => {
+  if (!req.path.startsWith('/static') && !req.path.startsWith('/vendor')) {
+    res.setHeader('Cache-Control', 'no-store, no-cache, must-revalidate');
+    res.setHeader('Pragma', 'no-cache');
+  }
+  next();
+});
 app.use('/static', express.static(path.join(ROOT, 'public'), { maxAge: '1h' }));
 app.use('/vendor', express.static(path.join(ROOT, 'public/vendor'), { maxAge: '7d' }));
 

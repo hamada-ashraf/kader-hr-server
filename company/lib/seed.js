@@ -61,6 +61,9 @@ function seed() {
         e.al.trans, e.al.phone, e.al.inc, e.sh, e.st, e.ph, pw.salt, pw.hash, nowIso);
     }
 
+    const deptStmt = db.prepare('INSERT INTO departments (name, active, created_at) VALUES (?,?,?) ON CONFLICT (name) DO NOTHING');
+    for (const dn of [...new Set(EMPLOYEES.map(x => x.d).filter(Boolean))]) deptStmt.run(dn, 1, nowIso);
+
     const hrPw = makeSecret(DEMO_HR.password);
     const hrStmt = db.prepare(`INSERT INTO hr_users (phone, name, title, role, password_salt, password_hash, created_at)
                 VALUES (?,?,?,?,?,?,?)`);

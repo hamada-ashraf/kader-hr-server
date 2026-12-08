@@ -2,6 +2,18 @@
 /* قوالب HTML — التصميم نفسه المعتمد من نسخة العرض، بدون تغيير في الشكل */
 
 const T = require('../lib/time');
+const fs = require('fs');
+const path = require('path');
+const crypto = require('crypto');
+
+/* بصمة ملفات الواجهة: كل نشر بيغيّرها فالمتصفح بيجيب النسخة الجديدة */
+const ASSET_VER = (() => {
+  const h = crypto.createHash('sha256');
+  for (const f of ['public/js/checkin.js', 'public/css/employee.css']) {
+    try { h.update(fs.readFileSync(path.join(__dirname, '..', f))); } catch (e) { /* مش موجود */ }
+  }
+  return h.digest('hex').slice(0, 10);
+})();
 
 const esc = s => String(s == null ? '' : s)
   .replace(/&/g, '&amp;').replace(/</g, '&lt;').replace(/>/g, '&gt;')
@@ -30,7 +42,7 @@ const HEAD = (title) => `<!doctype html>
 <meta name="robots" content="noindex, nofollow">
 <title>${esc(title)}</title>
 <link rel="stylesheet" href="/vendor/leaflet/leaflet.css">
-<link rel="stylesheet" href="/static/css/employee.css">
+<link rel="stylesheet" href="/static/css/employee.css?v=${ASSET_VER}">
 <style>
   .kd-login-card{background:#fff;border:1px solid #e4eae7;border-radius:16px;padding:16px;margin-top:18px}
   .kd-login-card .field-lbl:first-child{margin-top:0}
@@ -226,7 +238,7 @@ window.KDR = ${JSON.stringify({
     serverIso
   })};
 </script>
-<script src="/static/js/checkin.js"></script>`;
+<script src="/static/js/checkin.js?v=${ASSET_VER}"></script>`;
 }
 
 function employeePage(opts) {

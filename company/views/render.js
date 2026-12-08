@@ -8,14 +8,14 @@ const esc = s => String(s == null ? '' : s)
 const initials = name => String(name || '').trim().split(/\s+/).slice(0, 2).map(w => w[0]).join('');
 
 /* ---------------- دخول الموارد البشرية ---------------- */
-function adminLoginPage({ company }) {
+function adminLoginPage({ company , assetVersion}) {
   return `<!doctype html>
 <html lang="ar" dir="rtl">
 <head>
 <meta charset="utf-8">
 <meta name="viewport" content="width=device-width, initial-scale=1">
 <title>كادر — دخول الموارد البشرية</title>
-<link rel="stylesheet" href="/static/css/admin.css">
+<link rel="stylesheet" href="/static/css/admin.css?v=${assetVersion || '1'}">
 </head>
 <body>
 <div style="min-height:100vh;display:grid;place-items:center;background:#f3f6f4;padding:20px">
@@ -59,7 +59,7 @@ document.getElementById('f').addEventListener('submit', async (e) => {
 }
 
 /* ---------------- هيكل شاشة الموارد البشرية ---------------- */
-function adminPage({ company, hr, serverNow }) {
+function adminPage({ company, hr, serverNow, assetVersion }) {
   const navItem = (key, label, ic, badge) => `<div class="nav-item" data-view="${key}" onclick="go('${key}')">
       <svg class="ic" width="18" height="18" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.9" stroke-linecap="round" stroke-linejoin="round">${ic}</svg>
       <span class="lbl">${label}</span>${badge ? `<span class="badge" id="badge-${key}">${badge}</span>` : ''}
@@ -70,7 +70,7 @@ function adminPage({ company, hr, serverNow }) {
 <meta charset="utf-8">
 <meta name="viewport" content="width=device-width, initial-scale=1">
 <title>كادر — الموارد البشرية</title>
-<link rel="stylesheet" href="/static/css/admin.css">
+<link rel="stylesheet" href="/static/css/admin.css?v=${assetVersion || '1'}">
 </head>
 <body>
 <div class="app">
@@ -133,7 +133,7 @@ function adminPage({ company, hr, serverNow }) {
 </aside>
 <div class="toast" id="toast"></div>
 <script>window.KDR_ADMIN = ${JSON.stringify({ serverNow, hr: { name: hr.name, phone: hr.phone, title: hr.title } })};</script>
-<script src="/static/js/admin.js"></script>
+<script src="/static/js/admin.js?v=${assetVersion || '1'}"></script>
 </body></html>`;
 }
 
