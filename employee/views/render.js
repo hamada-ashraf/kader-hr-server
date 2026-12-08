@@ -51,6 +51,7 @@ function employeeNav(view) {
   const tabs = [
     ['checkin', '/', 'الحضور', 'clock'],
     ['records', '/records', 'سجلي', 'home'],
+    ['requests', '/requests', 'طلباتي', 'pin'],
     ['payslip', '/payslip', 'مرتبي', 'wallet'],
     ['me', '/me', 'حسابي', 'user']
   ];
@@ -82,13 +83,13 @@ function loginPage({ company }) {
       <div class="kd-muted" style="margin-top:4px">${esc(company.name)}</div>
     </div>
     <form class="kd-login-card" id="loginForm">
-      <div class="field-lbl">رقم الموظف</div>
-      <input class="field-input" id="code" name="code" autocomplete="username" inputmode="text" placeholder="M-1030" required>
-      <div class="field-lbl">الرقم السري (PIN)</div>
-      <input class="field-input" id="pin" name="pin" type="password" autocomplete="current-password" inputmode="numeric" placeholder="••••" required>
+      <div class="field-lbl">رقم الموبايل</div>
+      <input class="field-input" id="phone" name="phone" type="tel" autocomplete="username" inputmode="tel" placeholder="01xxxxxxxxx" required>
+      <div class="field-lbl">كلمة السر</div>
+      <input class="field-input" id="password" name="password" type="password" autocomplete="current-password" placeholder="••••••" required>
       <button class="ck-confirm sm" type="submit" id="go">دخول</button>
       <div class="kd-err" id="err"></div>
-      <div class="kd-note">الدخول برقم الموظف والرقم السري اللي سلّمته لك الموارد البشرية. لو نسيت الرقم السري، كلّم الموارد البشرية.</div>
+      <div class="kd-note">الدخول برقم الموبايل وكلمة السر اللي سلّمته لك الموارد البشرية. لو نسيت كلمة السر، كلّم الموارد البشرية.</div>
     </form>
     <div style="text-align:center;margin-top:16px">
       <a href="/settings" style="font-size:11px;color:#8b9a94">سيرفر الشركة</a>
@@ -107,12 +108,12 @@ document.getElementById('loginForm').addEventListener('submit', async (e) => {
       method: 'POST',
       headers: { 'content-type': 'application/json', 'x-kdr-request': '1' },
       body: JSON.stringify({
-        code: document.getElementById('code').value.trim(),
-        pin: document.getElementById('pin').value.trim()
+        phone: document.getElementById('phone').value.trim(),
+        password: document.getElementById('password').value
       })
     });
     const data = await r.json();
-    if (!r.ok) throw new Error(data.error === 'too_many' ? 'محاولات كتير — استنى ١٠ دقايق وجرب تاني.' : 'رقم الموظف أو الرقم السري غلط.');
+    if (!r.ok) throw new Error(data.error === 'too_many' ? 'محاولات كتير — استنى ١٠ دقايق وجرب تاني.' : 'رقم الموبايل أو كلمة السر غلط.');
     location.href = data.redirect || '/';
   } catch (ex) {
     err.textContent = ex.message; err.classList.add('on');
@@ -233,10 +234,11 @@ function employeePage(opts) {
   let body;
   if (view === 'checkin') body = checkinBody(opts);
   else if (view === 'records') body = recordsBody(opts);
+  else if (view === 'requests') body = requestsBody(opts);
   else if (view === 'payslip') body = payslipBody(opts);
   else body = meBody(opts);
-  const extra = view === 'checkin' ? checkinScript(opts) : '';
-  return `${HEAD('كادر — ' + ({ checkin: 'الحضور', records: 'سجلي', payslip: 'مرتبي', me: 'حسابي' }[view]))}
+  const extra = view === 'checkin' ? checkinScript(opts) : (view === 'requests' ? requestsScript() : '');
+  return `${HEAD('كادر — ' + ({ checkin: 'الحضور', records: 'سجلي', requests: 'طلباتي', payslip: 'مرتبي', me: 'حسابي' }[view]))}
 <body>
 <div class="kd">${body}</div>
 ${extra}
@@ -272,6 +274,80 @@ function recordsBody({ employee, branch, now, records }) {
     </div>
     ${employeeNav('records')}
   </div>`;
+}
+
+
+/* ---------------- طلباتي: وقت إضافي / عمل ميداني ---------------- */
+function requestsBody({ employee, branch, now, requests, counts }) {
+  const KIND = { overtime: 'وقت إضافي', field: 'عمل ميداني' };
+  const tag = r => {
+    if (r.status === 'approved') return '<span class="kd-tag green">مقبول</span>';
+    if (r.status === 'rejected') return '<span class="kd-tag red">مرفوض</span>';
+    return '<span class="kd-tag" style="background:#fcf1dc;color:#a16b15">قيد المراجعة</span>';
+  };
+  const rows = requests.length ? requests.map(r => `
+    <div class="kd-rec">
+      <div class="kd-rec-top">
+        <div class="kd-rec-who"><b>${esc(KIND[r.kind] || r.kind)}</b><span class="kd-muted"> · ${esc(r.workDate)}</span></div>
+        ${tag(r)}${r.late ? '<span class="kd-tag red" style="margin-inline-start:6px">متأخر</span>' : ''}
+      </div>
+      <div class="kd-rec-facts">
+        ${r.kind === 'overtime' ? `<div class="kd-row"><span>المدة</span><b class="num">${r.minutes} دقيقة</b></div>` : ''}
+        ${r.note ? `<div class="kd-row"><span>الوصف</span><b>${esc(r.note)}</b></div>` : ''}
+        ${r.decisionReason ? `<div class="kd-row"><span>سبب القرار</span><b>${esc(r.decisionReason)}</b></div>` : ''}
+      </div>
+    </div>`).join('') : '<div class="kd-empty">مفيش طلبات لسه.</div>';
+
+  return `${employeeHead({ employee, branch, now, sub: 'طلباتي' })}
+    <div class="kd-body" style="padding-top:4px">
+      <div class="kd-muted" style="margin-bottom:8px">قيد المراجعة: ${counts.pending || 0} · مقبول: ${counts.approved || 0} · مرفوض: ${counts.rejected || 0}${counts.late ? ' · متأخر: ' + counts.late : ''}</div>
+      <div class="kd-panel">
+        <div class="field-lbl">نوع الطلب</div>
+        <select class="field-input" id="rkind">
+          <option value="overtime">وقت إضافي</option>
+          <option value="field">عمل ميداني</option>
+        </select>
+        <div id="rminWrap">
+          <div class="field-lbl">عدد الدقائق</div>
+          <input class="field-input" id="rmin" type="number" min="15" max="600" step="5" value="60" inputmode="numeric">
+        </div>
+        <div class="field-lbl">التاريخ</div>
+        <input class="field-input" id="rdate" type="date" value="${esc(now.workDate || '')}">
+        <div class="field-lbl">الوصف</div>
+        <input class="field-input" id="rnote" placeholder="مثال: تغطية إقفال المخزون">
+        <button class="ck-confirm sm" type="button" id="rsubmit">إرسال الطلب</button>
+        <div class="kd-err" id="rerr"></div>
+      </div>
+      ${rows}
+    </div>
+    ${employeeNav('requests')}
+  </div>`;
+}
+
+function requestsScript() {
+  return `<script>
+(function(){
+  var kind = document.getElementById('rkind');
+  var wrap = document.getElementById('rminWrap');
+  function sync(){ wrap.style.display = kind.value === 'overtime' ? '' : 'none'; }
+  kind.addEventListener('change', sync); sync();
+  document.getElementById('rsubmit').addEventListener('click', async function(){
+    var btn = this, err = document.getElementById('rerr');
+    err.classList.remove('on'); btn.disabled = true; btn.textContent = 'جاري الإرسال…';
+    try {
+      var body = { kind: kind.value, workDate: document.getElementById('rdate').value, note: document.getElementById('rnote').value };
+      if (kind.value === 'overtime') body.minutes = Number(document.getElementById('rmin').value);
+      var r = await fetch('/api/requests', { method: 'POST', headers: { 'content-type': 'application/json', 'x-kdr-request': '1' }, body: JSON.stringify(body) });
+      var d = await r.json();
+      if (!r.ok) throw new Error(d.message || 'مش قادر أرسل الطلب');
+      location.reload();
+    } catch (e) {
+      err.textContent = e.message; err.classList.add('on');
+      btn.disabled = false; btn.textContent = 'إرسال الطلب';
+    }
+  });
+})();
+</script>`;
 }
 
 /* ---------------- مرتبي ---------------- */

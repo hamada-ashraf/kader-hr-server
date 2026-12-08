@@ -27,7 +27,7 @@ function adminLoginPage({ company }) {
     </div>
     <form class="card" id="f">
       <div class="card-b">
-        <div class="fld"><label>البريد الإلكتروني</label><input class="inp" id="email" type="email" autocomplete="username" required></div>
+        <div class="fld"><label>رقم الموبايل</label><input class="inp" id="phone" type="tel" inputmode="tel" autocomplete="username" placeholder="01xxxxxxxxx" required></div>
         <div class="fld"><label>كلمة السر</label><input class="inp" id="password" type="password" autocomplete="current-password" required></div>
         <button class="btn btn-primary" style="width:100%;justify-content:center;margin-top:6px" type="submit" id="go">دخول</button>
         <div class="note" id="err" style="display:none;margin-top:12px;background:#FBEAE7;border-color:#F3D3CC;color:#8E2F20"></div>
@@ -44,10 +44,10 @@ document.getElementById('f').addEventListener('submit', async (e) => {
     const r = await fetch('/api/admin/login', {
       method: 'POST',
       headers: { 'content-type': 'application/json', 'x-kdr-request': '1' },
-      body: JSON.stringify({ email: document.getElementById('email').value.trim(), password: document.getElementById('password').value })
+      body: JSON.stringify({ phone: document.getElementById('phone').value.trim(), password: document.getElementById('password').value })
     });
     const data = await r.json();
-    if (!r.ok) throw new Error(data.error === 'too_many' ? 'محاولات كتير — استنى ١٠ دقايق.' : 'البريد أو كلمة السر غلط.');
+    if (!r.ok) throw new Error(data.error === 'too_many' ? 'محاولات كتير — استنى ١٠ دقايق.' : 'رقم الموبايل أو كلمة السر غلط.');
     location.href = data.redirect || '/admin';
   } catch (ex) {
     err.textContent = ex.message; err.style.display = 'block';
@@ -88,6 +88,7 @@ function adminPage({ company, hr, serverNow }) {
       ${navItem('dashboard', 'لوحة التحكم', '<rect x="3" y="3" width="7" height="7" rx="2"/><rect x="14" y="3" width="7" height="7" rx="2"/><rect x="3" y="14" width="7" height="7" rx="2"/><rect x="14" y="14" width="7" height="7" rx="2"/>')}
       <div class="nav-group">الوقت</div>
       ${navItem('attendance', 'الحضور والانصراف', '<circle cx="12" cy="12" r="8.6"/><path d="M12 7.4V12l3.2 2"/>', '0')}
+      ${navItem('requests', 'الطلبات', '<path d="M6 3h12v18l-3-2-3 2-3-2-3 2z" stroke-linejoin="round"/><path d="M9 8h6M9 12h6"/>', '0')}
       <div class="nav-group">المال</div>
       ${navItem('payroll', 'المرتبات', '<rect x="3" y="6" width="18" height="13" rx="3"/><path d="M3 10h18"/><circle cx="17" cy="14.5" r="1.2"/>')}
     </nav>
@@ -127,7 +128,7 @@ function adminPage({ company, hr, serverNow }) {
   <div class="drawer-b" id="drawerBody"></div>
 </aside>
 <div class="toast" id="toast"></div>
-<script>window.KDR_ADMIN = ${JSON.stringify({ serverNow, hr: { name: hr.name, email: hr.email, title: hr.title } })};</script>
+<script>window.KDR_ADMIN = ${JSON.stringify({ serverNow, hr: { name: hr.name, phone: hr.phone, title: hr.title } })};</script>
 <script src="/static/js/admin.js"></script>
 </body></html>`;
 }

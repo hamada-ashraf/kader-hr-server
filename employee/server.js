@@ -111,6 +111,26 @@ function offlinePage(res, err) {
 
 /* ---------- شاشات التطبيق ---------- */
 
+/* صور الحضور: تمرير من سيرفر الشركة للموظف صاحبها */
+app.get('/media/attendance/:id', async (req, res) => {
+  const base = companyUrl();
+  const sid = sessionId(req);
+  if (!base || !sid) return res.status(401).send('unauthorized');
+  try {
+    const r = await fetch(base + '/media/attendance/' + encodeURIComponent(req.params.id), {
+      headers: { cookie: 'kdr_sid=' + sid },
+      signal: AbortSignal.timeout(8000)
+    });
+    if (!r.ok) return res.status(r.status).send('no photo');
+    const buf = Buffer.from(await r.arrayBuffer());
+    res.setHeader('content-type', r.headers.get('content-type') || 'image/jpeg');
+    res.setHeader('cache-control', 'private, max-age=0, no-store');
+    res.send(buf);
+  } catch (e) {
+    res.status(502).send('unreachable');
+  }
+});
+
 app.get('/settings', (req, res) => {
   res.type('html').send(settingsPage({ companyUrl: companyUrl() }));
 });
@@ -141,7 +161,7 @@ app.get('/login', (req, res) => {
 });
 
 app.post('/api/login', async (req, res) => {
-  const body = { code: String(req.body.code || '').trim(), pin: String(req.body.pin || '').trim() };
+  const body = { phone: String(req.body.phone || '').trim(), password: String(req.body.password || '') };
   let r;
   try {
     r = await callCompany(req, 'POST', '/api/login', body);
@@ -210,6 +230,44 @@ app.get('/records', async (req, res) => {
     }));
   } catch (err) {
     return offlinePage(res, err);
+  }
+});
+
+app.get('/requests', async (req, res) => {
+  if (!companyUrl()) return res.redirect('/settings');
+  if (!sessionId(req)) return res.redirect('/login');
+  try {
+    const [boot, list] = await Promise.all([
+      callCompany(req, 'GET', '/api/employee/session'),
+      callCompany(req, 'GET', '/api/employee/requests')
+    ]);
+    if (boot.status === 401 || list.status === 401) return res.redirect('/login');
+    res.type('html').send(employeePage({
+      view: 'requests',
+      company: boot.data.company,
+      employee: boot.data.employee,
+      branch: boot.data.branch,
+      now: boot.data.now,
+      requests: (list.data && list.data.requests) || [],
+      counts: (list.data && list.data.counts) || {}
+    }));
+  } catch (err) {
+    return offlinePage(res, err);
+  }
+});
+
+app.post('/api/requests', async (req, res) => {
+  const body = {
+    kind: String(req.body.kind || '').trim(),
+    workDate: String(req.body.workDate || '').trim(),
+    note: String(req.body.note || '').trim(),
+    minutes: req.body.minutes == null || req.body.minutes === '' ? null : Number(req.body.minutes)
+  };
+  try {
+    const r = await callCompany(req, 'POST', '/api/requests', body);
+    return res.status(r.status).json(r.data || { error: 'server_error' });
+  } catch (err) {
+    return res.status(503).json({ error: err.code, message: 'مش قادر أوصل لسيرفر الشركة' });
   }
 });
 

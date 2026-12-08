@@ -7,7 +7,7 @@ const fs = require('fs');
 const crypto = require('crypto');
 const express = require('express');
 
-const { db, DATA_DIR, PHOTO_DIR, DB_PATH, audit } = require('./lib/db');
+const { db, DATA_DIR, PHOTO_DIR, DB_PATH, audit, savePhoto, readPhoto } = require('./lib/db');
 const auth = require('./lib/auth');
 const T = require('./lib/time');
 const payroll = require('./lib/payroll');
@@ -119,15 +119,15 @@ app.get('/api/health', (req, res) => {
 });
 
 app.post('/api/login', (req, res) => {
-  const code = String(req.body.code || '').trim().toUpperCase();
-  const pin = String(req.body.pin || '').trim();
-  if (!code || !pin) return res.status(400).json({ error: 'missing' });
-  const key = 'emp:' + (req.ip || '') + ':' + code;
+  const phone = normalizePhone(req.body.phone);
+  const password = String(req.body.password || '');
+  if (!phone || !password) return res.status(400).json({ error: 'missing' });
+  const key = 'emp:' + (req.ip || '') + ':' + phone;
   if (auth.tooManyAttempts(key)) return res.status(429).json({ error: 'too_many' });
 
-  const emp = db.prepare('SELECT * FROM employees WHERE code = ?').get(code);
-  if (!emp || !auth.checkSecret(pin, emp.pin_salt, emp.pin_hash)) {
-    audit('employee:' + code, 'login.failed', req.ip);
+  const emp = db.prepare('SELECT * FROM employees WHERE phone = ?').get(phone);
+  if (!emp || !auth.checkSecret(password, emp.password_salt, emp.password_hash)) {
+    audit('employee:' + phone, 'login.failed', req.ip);
     return res.status(401).json({ error: 'bad_credentials' });
   }
   auth.clearAttempts(key);
@@ -162,15 +162,21 @@ function readCapture(req) {
   return { lat, lng, accuracy, bytes };
 }
 
-/* الصورة كملف على القرص، والبصمة في قاعدة البيانات */
+/* الصورة تُخزَّن داخل قاعدة البيانات نفسها، والبصمة محفوظة معها */
 function saveCapturePhoto(emp, workDate, bytes, tag, stamp) {
   const sha = crypto.createHash('sha256').update(bytes).digest('hex');
-  const dayDir = path.join(PHOTO_DIR, workDate);
-  fs.mkdirSync(dayDir, { recursive: true });
-  const fileName = `${emp.code}-${tag}-${stamp}-${crypto.randomBytes(4).toString('hex')}.jpg`;
-  const absPath = path.join(dayDir, fileName);
-  fs.writeFileSync(absPath, bytes, { mode: 0o600 });
-  return { sha, absPath, relPath: path.join('photos', workDate, fileName).split(path.sep).join('/') };
+  return { sha, absPath: null, relPath: 'db' };
+}
+
+/* توحيد رقم الموبايل: أرقام إنجليزية فقط، ويقبل ‎+20 أو 0020 أو 0 في البداية */
+function normalizePhone(value) {
+  let s = String(value == null ? '' : value);
+  const ar = '٠١٢٣٤٥٦٧٨٩', fa = '۰۱۲۳۴۵۶۷۸۹';
+  s = s.replace(/[٠-٩]/g, (d) => String(ar.indexOf(d))).replace(/[۰-۹]/g, (d) => String(fa.indexOf(d)));
+  s = s.replace(/[^0-9]/g, '');
+  if (s.startsWith('0020')) s = '0' + s.slice(4);
+  else if (s.startsWith('20') && s.length === 12) s = '0' + s.slice(2);
+  return s;
 }
 
 app.get('/', (req, res) => res.redirect('/admin'));
@@ -248,7 +254,6 @@ app.post('/api/checkin', apiEmployee, (req, res) => {
   const lateMin = Math.max(0, inMin - bounds.start);
   const shot = saveCapturePhoto(emp, wd, bytes, 'in', now.getTime());
   const sha = shot.sha;
-  const absPath = shot.absPath;
   const relPath = shot.relPath;
 
   const note = accuracy > 200 ? 'دقة موقع ضعيفة (أكثر من ٢٠٠ متر)' : null;
@@ -262,9 +267,9 @@ app.post('/api/checkin', apiEmployee, (req, res) => {
         relPath, sha, bytes.length, String(req.get('user-agent') || '').slice(0, 300),
         req.ip, 'app', lateMin, note);
   } catch (err) {
-    fs.unlinkSync(absPath);
     throw err;
   }
+  savePhoto(info.lastInsertRowid, bytes, 'image/jpeg', sha);
 
   audit('employee:' + emp.code, 'attendance.checkin',
     `id=${info.lastInsertRowid} date=${wd} distance=${distance}m inside=${inside} photo=${sha.slice(0, 12)}`);
@@ -340,9 +345,9 @@ app.post('/api/checkout', apiEmployee, (req, res) => {
         shot.relPath, shot.sha, bytes.length, String(req.get('user-agent') || '').slice(0, 300),
         req.ip, 'app', 0, note);
   } catch (err) {
-    fs.unlinkSync(shot.absPath);
     throw err;
   }
+  savePhoto(info.lastInsertRowid, bytes, 'image/jpeg', shot.sha);
 
   audit('employee:' + emp.code, 'attendance.checkout',
     `id=${info.lastInsertRowid} date=${wd} distance=${distance}m inside=${inside} worked=${workedMin}m overtime=${overtimeMin}m photo=${shot.sha.slice(0, 12)}`);
@@ -425,6 +430,108 @@ app.get('/api/employee/me', requireEmployee, (req, res) => {
   });
 });
 
+/* ---------- الطلبات: وقت إضافي أو عمل ميداني ---------- */
+const REQUEST_KINDS = ['overtime', 'field'];
+
+function lateRequest(row) {
+  if (!row || row.status !== 'pending') return false;
+  const age = Date.now() - new Date(row.created_at).getTime();
+  return age > 24 * 60 * 60 * 1000;
+}
+
+function publicRequest(row) {
+  return {
+    id: row.id,
+    kind: row.kind,
+    workDate: row.work_date,
+    minutes: row.minutes,
+    note: row.note,
+    status: row.status,
+    createdAt: row.created_at,
+    decidedAt: row.decided_at,
+    decidedBy: row.decided_by,
+    decisionReason: row.decision_reason,
+    late: lateRequest(row)
+  };
+}
+
+app.post('/api/requests', apiEmployee, (req, res) => {
+  const emp = req.auth.employee;
+  const kind = String(req.body.kind || '').trim();
+  if (!REQUEST_KINDS.includes(kind)) return res.status(400).json({ error: 'bad_kind', message: 'نوع الطلب غير معروف' });
+  const workDate = /^\d{4}-\d{2}-\d{2}$/.test(String(req.body.workDate || '')) ? req.body.workDate : T.workDate();
+  const note = String(req.body.note || '').trim().slice(0, 500);
+  let minutes = null;
+  if (kind === 'overtime') {
+    minutes = Number(req.body.minutes);
+    if (!Number.isFinite(minutes) || minutes < 15 || minutes > 600) {
+      return res.status(400).json({ error: 'bad_minutes', message: 'مدة الوقت الإضافي لازم تكون بين ١٥ و٦٠٠ دقيقة' });
+    }
+    minutes = Math.round(minutes);
+  } else if (!note) {
+    return res.status(400).json({ error: 'missing_note', message: 'اكتب وصف العمل الميداني' });
+  }
+
+  const info = db.prepare(`INSERT INTO requests (employee_id, kind, work_date, minutes, note, status, created_at)
+                           VALUES (?,?,?,?,?,?,?)`)
+    .run(emp.id, kind, workDate, minutes, note || null, 'pending', new Date().toISOString());
+  audit('employee:' + emp.code, 'request.create', `id=${info.lastInsertRowid} kind=${kind} date=${workDate} minutes=${minutes}`);
+  const row = db.prepare('SELECT * FROM requests WHERE id = ?').get(info.lastInsertRowid);
+  res.json({ ok: true, request: publicRequest(row) });
+});
+
+app.get('/api/employee/requests', apiEmployee, (req, res) => {
+  const emp = req.auth.employee;
+  const rows = db.prepare('SELECT * FROM requests WHERE employee_id = ? ORDER BY id DESC LIMIT 60').all(emp.id);
+  const counts = { pending: 0, approved: 0, rejected: 0, late: 0 };
+  for (const r of rows) {
+    counts[r.status] = (counts[r.status] || 0) + 1;
+    if (lateRequest(r)) counts.late++;
+  }
+  res.json({ requests: rows.map(publicRequest), counts });
+});
+
+app.get('/api/admin/requests', apiHr, (req, res) => {
+  const status = ['pending', 'approved', 'rejected'].includes(String(req.query.status)) ? req.query.status : null;
+  const sql = `SELECT r.*, e.code, e.name, e.dept, e.title, b.name AS branch_name
+               FROM requests r
+               JOIN employees e ON e.id = r.employee_id
+               JOIN branches b ON b.id = e.branch_id
+               ${status ? 'WHERE r.status = ?' : ''}
+               ORDER BY r.status = 'pending' DESC, r.id DESC LIMIT 200`;
+  const rows = status ? db.prepare(sql).all(status) : db.prepare(sql).all();
+  const all = db.prepare('SELECT status, created_at FROM requests').all();
+  const counts = { all: all.length, pending: 0, approved: 0, rejected: 0, late: 0 };
+  for (const r of all) {
+    counts[r.status] = (counts[r.status] || 0) + 1;
+    if (lateRequest(r)) counts.late++;
+  }
+  res.json({
+    counts,
+    requests: rows.map(r => Object.assign(publicRequest(r), {
+      employee: { code: r.code, name: r.name, dept: r.dept, title: r.title },
+      branch: r.branch_name
+    }))
+  });
+});
+
+app.post('/api/admin/requests/:id/decide', apiHr, (req, res) => {
+  const id = Number(req.params.id);
+  const action = String(req.body.action || '').trim();
+  const reason = String(req.body.reason || '').trim().slice(0, 500);
+  if (!['approve', 'reject'].includes(action)) return res.status(400).json({ error: 'bad_action' });
+  if (reason.length < 3) return res.status(400).json({ error: 'reason_required', message: 'السبب مطلوب مع القرار' });
+  const row = db.prepare('SELECT * FROM requests WHERE id = ?').get(id);
+  if (!row) return res.status(404).json({ error: 'not_found' });
+  if (row.status !== 'pending') return res.status(409).json({ error: 'already_decided' });
+  const status = action === 'approve' ? 'approved' : 'rejected';
+  db.prepare(`UPDATE requests SET status = ?, decided_by = ?, decided_at = ?, decision_reason = ?
+              WHERE id = ?`).run(status, 'hr:' + req.auth.hr.phone, new Date().toISOString(), reason, id);
+  audit('hr:' + req.auth.hr.phone, 'request.' + status, `id=${id} reason=${reason.slice(0, 60)}`);
+  const after = db.prepare('SELECT * FROM requests WHERE id = ?').get(id);
+  res.json({ ok: true, request: publicRequest(after) });
+});
+
 /* ---------- الصور: متاحة للموظف صاحبها أو للموارد البشرية فقط ---------- */
 app.get('/media/attendance/:id', (req, res) => {
   const s = auth.readSession(req);
@@ -433,10 +540,10 @@ app.get('/media/attendance/:id', (req, res) => {
   if (!rec) return res.status(404).send('not found');
   if (s.kind === 'employee' && s.employee.id !== rec.employee_id) return res.status(403).send('forbidden');
   if (!rec.photo_path) return res.status(404).send('no photo');
-  const abs = path.join(DATA_DIR, rec.photo_path);
-  if (!fs.existsSync(abs)) return res.status(404).send('missing file');
+  const shot = readPhoto(rec.id);
+  if (!shot || !shot.data) return res.status(404).send('missing photo');
   res.setHeader('Cache-Control', 'private, max-age=0, no-store');
-  res.type('image/jpeg').send(fs.readFileSync(abs));
+  res.type(shot.mime || 'image/jpeg').send(shot.data);
 });
 
 /* ================= واجهة الموارد البشرية ================= */
@@ -448,21 +555,21 @@ app.get('/admin/login', (req, res) => {
 });
 
 app.post('/api/admin/login', (req, res) => {
-  const email = String(req.body.email || '').trim().toLowerCase();
+  const phone = normalizePhone(req.body.phone);
   const password = String(req.body.password || '');
-  if (!email || !password) return res.status(400).json({ error: 'missing' });
-  const key = 'hr:' + (req.ip || '') + ':' + email;
+  if (!phone || !password) return res.status(400).json({ error: 'missing' });
+  const key = 'hr:' + (req.ip || '') + ':' + phone;
   if (auth.tooManyAttempts(key)) return res.status(429).json({ error: 'too_many' });
 
-  const user = db.prepare('SELECT * FROM hr_users WHERE lower(email) = ?').get(email);
+  const user = db.prepare('SELECT * FROM hr_users WHERE phone = ?').get(phone);
   if (!user || !auth.checkSecret(password, user.password_salt, user.password_hash)) {
-    audit('hr:' + email, 'login.failed', req.ip);
+    audit('hr:' + phone, 'login.failed', req.ip);
     return res.status(401).json({ error: 'bad_credentials' });
   }
   auth.clearAttempts(key);
   const session = auth.createSession('hr', user.id, req);
   auth.setSessionCookie(res, session);
-  audit('hr:' + user.email, 'login.ok', req.ip);
+  audit('hr:' + phone, 'login.ok', req.ip);
   res.json({ ok: true, redirect: '/admin' });
 });
 
@@ -620,9 +727,9 @@ app.get('/api/admin/attendance/:id', apiHr, (req, res) => {
 
   let integrity = null;
   if (rec.photo_path) {
-    const abs = path.join(DATA_DIR, rec.photo_path);
-    if (fs.existsSync(abs)) {
-      const bytes = fs.readFileSync(abs);
+    const stored = readPhoto(rec.id);
+    if (stored && stored.data) {
+      const bytes = stored.data;
       const sha = crypto.createHash('sha256').update(bytes).digest('hex');
       integrity = {
         storedSha256: rec.photo_sha256,
@@ -716,7 +823,7 @@ app.post('/api/admin/payroll/run', apiHr, (req, res) => {
   if (!/^\d{4}-\d{2}$/.test(period)) return res.status(400).json({ error: 'bad_period' });
   const rule = payroll.activeRule();
   const computed = payroll.computePeriod(period, rule);
-  const runId = payroll.storeRun(computed, 'hr:' + req.auth.hr.email);
+  const runId = payroll.storeRun(computed, 'hr:' + req.auth.hr.phone);
   res.json({ ok: true, runId, period });
 });
 
@@ -741,8 +848,9 @@ app.listen(PORT, HOST, () => {
   if (seedResult.seeded) {
     console.log('');
     console.log('  تم تجهيز بيانات الشركة التجريبية:');
-    console.log('    موظف تجريبي: ' + seedLib.EMPLOYEES[0].c + ' / PIN ' + seedLib.DEMO_PIN);
-    console.log('    موارد بشرية: ' + seedLib.DEMO_HR.email + ' / ' + seedLib.DEMO_HR.password);
+    console.log('    موظف تجريبي: ' + seedLib.EMPLOYEES[0].c + ' / ' + seedLib.EMPLOYEES[0].ph + ' / ' + seedLib.DEMO_PASSWORD);
+    console.log('    موارد بشرية: ' + seedLib.DEMO_HR.phone + ' / ' + seedLib.DEMO_HR.password);
+    console.log('    مدير الفرع: ' + seedLib.DEMO_MANAGER.phone + ' / ' + seedLib.DEMO_MANAGER.password);
     console.log('    سجلات حضور تجريبية: ' + seedResult.attendance + ' سجل — ومسير ' + seedResult.payrollPeriod);
   }
   console.log('');

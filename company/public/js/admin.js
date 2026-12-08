@@ -4,6 +4,7 @@
   const money = n => Number(n || 0).toLocaleString('en-US');
   const state = {
     view: 'dashboard',
+    reqFilter: 'all',
     attDate: null, attFilter: 'all', attBranch: 'all', attDept: 'all', attQuery: '',
     payPeriod: null, payFilter: 'all',
     data: {}
@@ -72,7 +73,8 @@
   const TITLES = {
     dashboard: ['لوحة التحكم', 'الرئيسية — نظرة عامة على اليوم'],
     attendance: ['الحضور والانصراف', 'سجل الحضور المسجّل على السيرفر'],
-    payroll: ['المرتبات', 'مسير محسوب من سجلات الحضور']
+    payroll: ['المرتبات', 'مسير محسوب من سجلات الحضور'],
+    requests: ['الطلبات', 'وقت إضافي وعمل ميداني — بانتظار قرار']
   };
 
   async function go(view, patch) {
@@ -86,6 +88,7 @@
     try {
       if (view === 'dashboard') await renderDashboard();
       else if (view === 'attendance') await renderAttendance();
+      else if (view === 'requests') await renderRequests();
       else await renderPayroll();
     } catch (e) {
       $('view').innerHTML = `<div class="note" style="background:#FBEAE7;border-color:#F3D3CC;color:#8E2F20">تعذّر تحميل البيانات: ${e.message}</div>`;
@@ -381,6 +384,104 @@
         </div>`);
     } catch (e) {
       toast('تعذّر فتح السجل');
+    }
+  };
+
+
+  /* ================= الطلبات ================= */
+  const REQ_KIND = { overtime: 'وقت إضافي', field: 'عمل ميداني' };
+  const REQ_ST = {
+    pending: ['قيد المراجعة', 'c-amber'],
+    approved: ['مقبول', 'c-ok'],
+    rejected: ['مرفوض', 'c-red']
+  };
+
+  async function renderRequests() {
+    const d = await api('/api/admin/requests');
+    state.data.requests = d;
+    const c = d.counts || {};
+    if ($('badge-requests')) $('badge-requests').textContent = String(c.pending || 0);
+
+    let rows = d.requests || [];
+    if (state.reqFilter === 'late') rows = rows.filter(r => r.late);
+    else if (state.reqFilter !== 'all') rows = rows.filter(r => r.status === state.reqFilter);
+
+    const st = r => {
+      const s = REQ_ST[r.status] || ['—', 'c-gray'];
+      return `<span class="chip ${s[1]}"><span class="d"></span>${s[0]}</span>${r.late ? ' <span class="chip c-red">متأخر</span>' : ''}`;
+    };
+
+    $('view').innerHTML = `
+      <div class="card" style="margin-bottom:14px">
+        <div class="card-b" style="padding-top:14px">
+          <div class="seg" style="flex-wrap:wrap">
+            ${[['all', 'الكل', c.all], ['pending', 'قيد المراجعة', c.pending], ['late', 'متأخر', c.late], ['approved', 'مقبول', c.approved], ['rejected', 'مرفوض', c.rejected]].map(([k, l, n]) =>
+              `<button class="${state.reqFilter === k ? 'on' : ''}" onclick="setReqFilter('${k}')">${l}<span class="n num">${n || 0}</span></button>`).join('')}
+          </div>
+        </div>
+      </div>
+      <div class="card">
+        <div class="card-h"><h3>طلبات الموظفين</h3><div class="sub">${rows.length} طلب</div><div class="spacer"></div>
+          <span class="hint">القرار لازم يكون مع سبب مكتوب</span></div>
+        <div class="card-b" style="padding-top:0">
+          <div class="table-wrap"><table class="resp">
+            <thead><tr><th>الموظف</th><th>النوع</th><th>التاريخ</th><th>التفاصيل</th><th>الحالة</th><th>سبب القرار</th><th></th></tr></thead>
+            <tbody>
+            ${rows.map(r => `
+              <tr class="row" onclick="openRequest(${r.id})">
+                <td data-label="الموظف"><div class="emp"><div class="av ${avClass(r.employee.name)}">${initials(r.employee.name)}</div>
+                  <div class="t"><b>${r.employee.name}</b><span>${r.employee.code} · ${r.employee.dept}</span></div></div></td>
+                <td data-label="النوع"><span class="chip ${r.kind === 'overtime' ? 'c-amber' : 'c-gray'}">${REQ_KIND[r.kind] || r.kind}</span></td>
+                <td data-label="التاريخ"><span class="tnum">${r.workDate}</span></td>
+                <td data-label="التفاصيل">${r.kind === 'overtime' ? `<b class="num">${r.minutes}</b> دقيقة` : ''}${r.note ? `<div class="hint" style="font-size:10.5px">${r.note}</div>` : ''}</td>
+                <td data-label="الحالة">${st(r)}</td>
+                <td data-label="سبب القرار"><span class="hint" style="font-size:10.5px">${r.decisionReason || '—'}</span></td>
+                <td data-label="" style="text-align:left"><span class="hint" style="font-size:10px">${r.status === 'pending' ? 'مراجعة ←' : 'عرض ←'}</span></td>
+              </tr>`).join('')}
+            </tbody>
+          </table></div>
+          ${rows.length === 0 ? '<div style="text-align:center;padding:28px;color:var(--muted)">لا توجد طلبات في هذا الفلتر</div>' : ''}
+        </div>
+      </div>`;
+  }
+
+  window.setReqFilter = v => { state.reqFilter = v; renderRequests(); };
+
+  window.openRequest = id => {
+    const r = ((state.data.requests || {}).requests || []).find(x => x.id === id);
+    if (!r) return;
+    const canDecide = r.status === 'pending';
+    openDrawer('طلب — ' + r.employee.name, `
+      <div class="fld"><label>النوع</label><div>${REQ_KIND[r.kind] || r.kind}</div></div>
+      <div class="fld"><label>التاريخ</label><div class="tnum">${r.workDate}</div></div>
+      ${r.kind === 'overtime' ? `<div class="fld"><label>المدة</label><div class="tnum">${r.minutes} دقيقة</div></div>` : ''}
+      ${r.note ? `<div class="fld"><label>الوصف</label><div>${r.note}</div></div>` : ''}
+      <div class="fld"><label>الحالة</label><div>${(REQ_ST[r.status] || ['—'])[0]}${r.late ? ' — متأخر (أكثر من يوم بدون قرار)' : ''}</div></div>
+      ${r.decisionReason ? `<div class="fld"><label>سبب القرار</label><div>${r.decisionReason}</div></div>` : ''}
+      ${canDecide ? `
+        <div class="fld"><label>سبب القرار (مطلوب)</label><textarea class="inp" id="decReason" rows="3" placeholder="اكتب سبب الموافقة أو الرفض"></textarea></div>
+        <div style="display:flex;gap:8px;margin-top:10px">
+          <button class="btn btn-primary" onclick="decideRequest(${r.id},'approve')">موافقة</button>
+          <button class="btn" onclick="decideRequest(${r.id},'reject')">رفض</button>
+        </div>` : ''}
+    `);
+  };
+
+  window.decideRequest = async (id, action) => {
+    const el = document.getElementById('decReason');
+    const reason = el ? el.value.trim() : '';
+    if (reason.length < 3) { toast('اكتب سبب القرار الأول'); return; }
+    try {
+      await api('/api/admin/requests/' + id + '/decide', {
+        method: 'POST',
+        headers: { 'content-type': 'application/json', 'x-kdr-request': '1' },
+        body: JSON.stringify({ action, reason })
+      });
+      closeDrawer();
+      toast(action === 'approve' ? 'تمت الموافقة على الطلب' : 'تم رفض الطلب');
+      await renderRequests();
+    } catch (e) {
+      toast('تعذر تنفيذ القرار: ' + e.message);
     }
   };
 

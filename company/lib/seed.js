@@ -9,8 +9,10 @@ const payroll = require('./payroll');
 const EMPLOYEES = require('./employees.seed.json');
 const BRANCHES = require('./branches.seed.json');
 
-const DEMO_PIN = '1234';
-const DEMO_HR = { email: 'mona@delta.com.eg', password: 'Kader#2026', name: 'منى عبد الرحمن', title: 'مديرة الموارد البشرية' };
+const DEMO_PASSWORD = 'Kader#2026';
+const DEMO_PIN = DEMO_PASSWORD;
+const DEMO_HR = { phone: '01000000001', password: 'Kader#2026', name: 'منى عبد الرحمن', title: 'مديرة الموارد البشرية' };
+const DEMO_MANAGER = { phone: '01000000002', password: 'Kader#2026', name: 'طارق سليم', title: 'مدير الفرع' };
 
 function hash(str) {
   let h = 2166136261;
@@ -48,21 +50,23 @@ function seed() {
     const bStmt = db.prepare('INSERT INTO branches (id, name, city, radius_m, lat, lng) VALUES (?,?,?,?,?,?)');
     for (const b of BRANCHES) bStmt.run(b.id, b.name, b.city, b.radius, b.lat, b.lng);
 
-    const pin = makeSecret(DEMO_PIN);
+    const pw = makeSecret(DEMO_PASSWORD);
     const eStmt = db.prepare(`INSERT INTO employees
       (code, name, dept, title, branch_id, hire_date, contract, basic_salary,
        allow_transport, allow_phone, allow_incentive, shift, status, phone,
-       pin_salt, pin_hash, created_at)
+       password_salt, password_hash, created_at)
       VALUES (?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?)`);
     for (const e of EMPLOYEES) {
       eStmt.run(e.c, e.n, e.d, e.t, e.b, e.h, e.ct, e.basic,
-        e.al.trans, e.al.phone, e.al.inc, e.sh, e.st, e.ph, pin.salt, pin.hash, nowIso);
+        e.al.trans, e.al.phone, e.al.inc, e.sh, e.st, e.ph, pw.salt, pw.hash, nowIso);
     }
 
-    const pw = makeSecret(DEMO_HR.password);
-    db.prepare(`INSERT INTO hr_users (email, name, title, role, password_salt, password_hash, created_at)
-                VALUES (?,?,?,?,?,?,?)`)
-      .run(DEMO_HR.email, DEMO_HR.name, DEMO_HR.title, 'hr_admin', pw.salt, pw.hash, nowIso);
+    const hrPw = makeSecret(DEMO_HR.password);
+    const hrStmt = db.prepare(`INSERT INTO hr_users (phone, name, title, role, password_salt, password_hash, created_at)
+                VALUES (?,?,?,?,?,?,?)`);
+    hrStmt.run(DEMO_HR.phone, DEMO_HR.name, DEMO_HR.title, 'hr_admin', hrPw.salt, hrPw.hash, nowIso);
+    const mgrPw = makeSecret(DEMO_MANAGER.password);
+    hrStmt.run(DEMO_MANAGER.phone, DEMO_MANAGER.name, DEMO_MANAGER.title, 'manager', mgrPw.salt, mgrPw.hash, nowIso);
   });
   tx();
 
@@ -90,10 +94,16 @@ function previousPeriod() {
 function seedAttendance() {
   const employees = db.prepare(`SELECT e.*, b.lat AS b_lat, b.lng AS b_lng, b.radius_m
                                 FROM employees e JOIN branches b ON b.id = e.branch_id`).all();
-  const stmt = db.prepare(`INSERT OR IGNORE INTO attendance
-    (employee_id, kind, work_date, server_ts, lat, lng, accuracy_m, distance_m, inside_geofence,
-     photo_path, photo_sha256, photo_bytes, device_ua, ip, source, late_min, note)
-    VALUES (?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?)`);
+  const COLS = '(employee_id, kind, work_date, server_ts, lat, lng, accuracy_m, distance_m, inside_geofence, photo_path, photo_sha256, photo_bytes, device_ua, ip, source, late_min, note)';
+  const pending = [];
+  const flush = () => {
+    while (pending.length) {
+      const chunk = pending.splice(0, 120);
+      const marks = chunk.map(() => '(?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?)').join(',');
+      const params = [].concat(...chunk);
+      db.prepare(`INSERT INTO attendance ${COLS} VALUES ${marks} ON CONFLICT (employee_id, work_date, kind) DO NOTHING`).run(...params);
+    }
+  };
 
   const today = T.workDate();
   const p = T.parts();
@@ -131,16 +141,18 @@ function seedAttendance() {
         const lateMin = Math.max(0, inMin - start);
         const note = outside ? 'خارج نطاق الفرع — يحتاج مراجعة' : null;
 
-        stmt.run(e.id, 'in', ds, inTs, lat, lng, 8, dist, outside ? 0 : 1,
-          null, null, null, 'سجل مستورد (بيانات تجريبية)', null, 'seed', lateMin, note);
-        stmt.run(e.id, 'out', ds, outTs, lat, lng, 8, dist, outside ? 0 : 1,
-          null, null, null, 'سجل مستورد (بيانات تجريبية)', null, 'seed', 0, note);
+        pending.push([e.id, 'in', ds, inTs, lat, lng, 8, dist, outside ? 0 : 1,
+          null, null, null, 'سجل مستورد (بيانات تجريبية)', null, 'seed', lateMin, note]);
+        pending.push([e.id, 'out', ds, outTs, lat, lng, 8, dist, outside ? 0 : 1,
+          null, null, null, 'سجل مستورد (بيانات تجريبية)', null, 'seed', 0, note]);
         rows += 2;
+        if (pending.length >= 120) flush();
       }
     }
+    flush();
   });
   tx();
   return { rows };
 }
 
-module.exports = { seed, isSeeded, DEMO_PIN, DEMO_HR, previousPeriod, EMPLOYEES };
+module.exports = { seed, isSeeded, DEMO_PIN, DEMO_PASSWORD, DEMO_HR, DEMO_MANAGER, previousPeriod, EMPLOYEES };

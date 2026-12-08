@@ -16,14 +16,16 @@ const DEFAULT_RULES = {
   restDays: [5],
   shiftStart: { 'صباحي': '09:00', 'مسائي': '14:00' },
   shiftEnd: { 'صباحي': '17:00', 'مسائي': '22:00' },
-  version: 'PR-2026.11',
-  rev: 'v3.2',
-  effectiveFrom: '2026-11-01'
+  approvedOvertime: true,
+  version: 'PR-2026.12',
+  rev: 'v3.3',
+  effectiveFrom: '2026-12-01'
 };
 
 const FINGERPRINT_KEYS = [
   'daysInMonth', 'workingHours', 'graceMinutes', 'lateFactor', 'absenceFactor',
-  'overtimeFactor', 'maxDeductionPct', 'geofenceRadius', 'shiftStart', 'shiftEnd'
+  'overtimeFactor', 'maxDeductionPct', 'geofenceRadius', 'shiftStart', 'shiftEnd',
+  'approvedOvertime'
 ];
 
 function fingerprint(rules) {
@@ -33,7 +35,8 @@ function fingerprint(rules) {
 
 function ensureDefaultRule(actor = 'system') {
   const existing = db.prepare('SELECT * FROM payroll_rules ORDER BY id DESC LIMIT 1').get();
-  if (existing) return existing;
+  /* ترقية نسخة القواعد عند تغيّرها: مسيران لنفس الشهر لا يتطابقان وهما يحسبان بطريقتين */
+  if (existing && existing.version === DEFAULT_RULES.version && existing.rev === DEFAULT_RULES.rev) return existing;
   const rules = DEFAULT_RULES;
   const info = db.prepare(`INSERT INTO payroll_rules
       (version, rev, effective_from, rules_json, fingerprint, created_at, created_by)
@@ -99,6 +102,15 @@ function computePeriod(period, rule) {
       }
     }
 
+    /* الوقت الإضافي المعتمد من الطلبات يدخل الحساب — لو القاعدة تفعّله */
+    let approvedOvertimeMinutes = 0;
+    if (rules.approvedOvertime) {
+      const approved = db.prepare(`SELECT minutes FROM requests
+        WHERE employee_id = ? AND kind = 'overtime' AND status = 'approved' AND work_date LIKE ?`).all(e.id, period + '%');
+      for (const a of approved) approvedOvertimeMinutes += Number(a.minutes || 0);
+      overtimeMinutes += approvedOvertimeMinutes;
+    }
+
     const presentDays = ins.length;
     const absenceDays = Math.max(0, workdays - presentDays);
     const allowances = e.allow_transport + e.allow_phone + e.allow_incentive;
@@ -133,6 +145,7 @@ function computePeriod(period, rule) {
       absenceDays,
       lateMinutes,
       overtimeMinutes,
+      approvedOvertimeMinutes,
       overtimeAmount,
       lateDeduction,
       absenceDeduction,

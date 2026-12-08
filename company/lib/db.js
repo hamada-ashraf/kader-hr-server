@@ -1,171 +1,356 @@
 'use strict';
-const fs = require('fs');
+/* طبقة البيانات: Postgres (Neon) خلف واجهة متزامنة تشبه better-sqlite3
+   حتى يبقى كل كود التطبيق كما هو. الصور تُخزَّن كمحتوى ثنائي في قاعدة البيانات
+   نفسها، فتبقى بعد إعادة التشغيل أو إعادة النشر. */
 const path = require('path');
 const crypto = require('crypto');
-const Database = require('better-sqlite3');
+const { Worker, MessageChannel, receiveMessageOnPort } = require('worker_threads');
+
+const DATABASE_URL = process.env.DATABASE_URL || '';
+if (!DATABASE_URL) {
+  throw new Error('DATABASE_URL غير مضبوط. شغّل السيرفر بمتغير البيئة DATABASE_URL.');
+}
 
 const ROOT = path.join(__dirname, '..');
 const DATA_DIR = process.env.KADER_DATA_DIR || path.join(ROOT, 'data');
 const PHOTO_DIR = path.join(DATA_DIR, 'photos');
-fs.mkdirSync(PHOTO_DIR, { recursive: true });
+const DB_PATH = 'postgres';
 
-const DB_PATH = path.join(DATA_DIR, 'kader.db');
-const db = new Database(DB_PATH);
-db.pragma('journal_mode = WAL');
-db.pragma('foreign_keys = ON');
+/* ---------- الجسر المتزامن ---------- */
+const sab = new SharedArrayBuffer(4);
+const flag = new Int32Array(sab);
+const { port1, port2 } = new MessageChannel();
 
-db.exec(`
+const worker = new Worker(path.join(__dirname, 'pg-worker.js'), {
+  workerData: { url: DATABASE_URL, sab, port: port2 },
+  transferList: [port2]
+});
+
+Atomics.wait(flag, 0, 0, 30000);
+let first = receiveMessageOnPort(port1);
+let waitTries = 0;
+while (!first && waitTries < 4000) {
+  Atomics.wait(flag, 0, 1, 5);
+  first = receiveMessageOnPort(port1);
+  waitTries++;
+}
+if (!first || !first.message || first.message.ready !== true) {
+  const err = first && first.message && first.message.error ? first.message.error : 'انتهت المهلة';
+  throw new Error('تعذر الاتصال بقاعدة البيانات: ' + err);
+}
+
+let seq = 0;
+
+function call(sql, params) {
+  const id = ++seq;
+  Atomics.store(flag, 0, 0);
+  port1.postMessage({ id, sql, params: params || [] });
+  Atomics.wait(flag, 0, 0, 60000);
+  let got = receiveMessageOnPort(port1);
+  let tries = 0;
+  while (!got && tries < 2000) {
+    Atomics.wait(flag, 0, 1, 5);
+    got = receiveMessageOnPort(port1);
+    tries++;
+  }
+  if (!got) throw new Error('لا يوجد رد من قاعدة البيانات');
+  const msg = got.message;
+  if (msg.event === 'fatal') throw new Error('قاعدة البيانات: ' + msg.error);
+  if (!msg.ok) {
+    const e = new Error(msg.error);
+    e.code = msg.code;
+    throw e;
+  }
+  return msg;
+}
+
+/* تحويل علامات better-sqlite3 (?) إلى صيغة Postgres ($1,$2,...) */
+function numbered(sql) {
+  let i = 0;
+  return sql.replace(/\?/g, () => '$' + ++i);
+}
+
+const INSERT_ID = /^\s*insert\s+into\s+([a-z_]+)/i;
+
+function prepare(sql) {
+  const isInsert = /^\s*insert\s/i.test(sql);
+  const hasReturning = /returning\s/i.test(sql);
+  let text = sql;
+  const noId = /^\s*insert\s+into\s+(app_secrets|attendance_photos)\b/i.test(sql);
+  if (isInsert && !hasReturning && !noId && INSERT_ID.test(sql)) text = sql.replace(/;\s*$/, '') + ' RETURNING id';
+  const q = numbered(text);
+
+  return {
+    get(...params) {
+      const r = call(q, params);
+      return r.rows[0];
+    },
+    all(...params) {
+      const r = call(q, params);
+      return r.rows;
+    },
+    run(...params) {
+      const r = call(q, params);
+      const row = r.rows[0] || {};
+      return { changes: r.rowCount, lastInsertRowid: row.id == null ? null : Number(row.id) };
+    }
+  };
+}
+
+function exec(sql) {
+  const parts = sql
+    .split(';')
+    .map((s) => s.trim())
+    .filter(Boolean);
+  for (const p of parts) call(p, []);
+}
+
+function transaction(fn) {
+  return (...args) => {
+    call('BEGIN', []);
+    try {
+      const out = fn(...args);
+      call('COMMIT', []);
+      return out;
+    } catch (e) {
+      try {
+        call('ROLLBACK', []);
+      } catch (_) {
+        /* تجاهل */
+      }
+      throw e;
+    }
+  };
+}
+
+const db = { prepare, exec, transaction, pragma() {} };
+
+/* ---------- المخطط ---------- */
+exec(`
 CREATE TABLE IF NOT EXISTS company (
-  id INTEGER PRIMARY KEY CHECK (id = 1),
-  name TEXT NOT NULL,
-  hq TEXT NOT NULL,
-  tz TEXT NOT NULL,
-  created_at TEXT NOT NULL
+  id integer PRIMARY KEY CHECK (id = 1),
+  name text NOT NULL,
+  hq text NOT NULL,
+  tz text NOT NULL,
+  created_at text NOT NULL
 );
 
 CREATE TABLE IF NOT EXISTS branches (
-  id TEXT PRIMARY KEY,
-  name TEXT NOT NULL,
-  city TEXT,
-  radius_m INTEGER NOT NULL,
-  lat REAL NOT NULL,
-  lng REAL NOT NULL
+  id text PRIMARY KEY,
+  name text NOT NULL,
+  city text,
+  radius_m integer NOT NULL,
+  lat double precision NOT NULL,
+  lng double precision NOT NULL
 );
 
 CREATE TABLE IF NOT EXISTS employees (
-  id INTEGER PRIMARY KEY AUTOINCREMENT,
-  code TEXT NOT NULL UNIQUE,
-  name TEXT NOT NULL,
-  dept TEXT,
-  title TEXT,
-  branch_id TEXT NOT NULL REFERENCES branches(id),
-  hire_date TEXT,
-  contract TEXT,
-  basic_salary INTEGER NOT NULL,
-  allow_transport INTEGER NOT NULL DEFAULT 0,
-  allow_phone INTEGER NOT NULL DEFAULT 0,
-  allow_incentive INTEGER NOT NULL DEFAULT 0,
-  shift TEXT NOT NULL DEFAULT 'صباحي',
-  status TEXT NOT NULL DEFAULT 'active',
-  phone TEXT,
-  pin_salt TEXT NOT NULL,
-  pin_hash TEXT NOT NULL,
-  photo_path TEXT,
-  created_at TEXT NOT NULL
+  id integer GENERATED BY DEFAULT AS IDENTITY PRIMARY KEY,
+  code text NOT NULL UNIQUE,
+  name text NOT NULL,
+  dept text,
+  title text,
+  branch_id text NOT NULL REFERENCES branches(id),
+  hire_date text,
+  contract text,
+  basic_salary integer NOT NULL,
+  allow_transport integer NOT NULL DEFAULT 0,
+  allow_phone integer NOT NULL DEFAULT 0,
+  allow_incentive integer NOT NULL DEFAULT 0,
+  shift text NOT NULL DEFAULT 'صباحي',
+  status text NOT NULL DEFAULT 'active',
+  phone text UNIQUE,
+  password_salt text,
+  password_hash text,
+  pin_salt text,
+  pin_hash text,
+  photo_path text,
+  created_at text NOT NULL
 );
 
 CREATE TABLE IF NOT EXISTS hr_users (
-  id INTEGER PRIMARY KEY AUTOINCREMENT,
-  email TEXT NOT NULL UNIQUE,
-  name TEXT NOT NULL,
-  title TEXT,
-  role TEXT NOT NULL DEFAULT 'hr_admin',
-  password_salt TEXT NOT NULL,
-  password_hash TEXT NOT NULL,
-  created_at TEXT NOT NULL
+  id integer GENERATED BY DEFAULT AS IDENTITY PRIMARY KEY,
+  email text UNIQUE,
+  phone text UNIQUE,
+  name text NOT NULL,
+  title text,
+  role text NOT NULL DEFAULT 'hr_admin',
+  password_salt text NOT NULL,
+  password_hash text NOT NULL,
+  created_at text NOT NULL
 );
 
 CREATE TABLE IF NOT EXISTS sessions (
-  id TEXT PRIMARY KEY,
-  token_hash TEXT NOT NULL,
-  kind TEXT NOT NULL CHECK (kind IN ('employee','hr')),
-  subject_id INTEGER NOT NULL,
-  created_at TEXT NOT NULL,
-  expires_at TEXT NOT NULL,
-  ip TEXT,
-  ua TEXT
+  id text PRIMARY KEY,
+  token_hash text NOT NULL,
+  kind text NOT NULL CHECK (kind IN ('employee','hr')),
+  subject_id integer NOT NULL,
+  created_at text NOT NULL,
+  expires_at text NOT NULL,
+  ip text,
+  ua text
 );
 
 CREATE TABLE IF NOT EXISTS attendance (
-  id INTEGER PRIMARY KEY AUTOINCREMENT,
-  employee_id INTEGER NOT NULL REFERENCES employees(id),
-  kind TEXT NOT NULL CHECK (kind IN ('in','out')),
-  work_date TEXT NOT NULL,
-  server_ts TEXT NOT NULL,
-  lat REAL,
-  lng REAL,
-  accuracy_m REAL,
-  distance_m INTEGER,
-  inside_geofence INTEGER,
-  photo_path TEXT,
-  photo_sha256 TEXT,
-  photo_bytes INTEGER,
-  device_ua TEXT,
-  ip TEXT,
-  source TEXT NOT NULL DEFAULT 'app',
-  late_min INTEGER NOT NULL DEFAULT 0,
-  note TEXT,
+  id integer GENERATED BY DEFAULT AS IDENTITY PRIMARY KEY,
+  employee_id integer NOT NULL REFERENCES employees(id),
+  kind text NOT NULL CHECK (kind IN ('in','out')),
+  work_date text NOT NULL,
+  server_ts text NOT NULL,
+  lat double precision,
+  lng double precision,
+  accuracy_m double precision,
+  distance_m integer,
+  inside_geofence integer,
+  photo_path text,
+  photo_sha256 text,
+  photo_bytes integer,
+  device_ua text,
+  ip text,
+  source text NOT NULL DEFAULT 'app',
+  late_min integer NOT NULL DEFAULT 0,
+  note text,
   UNIQUE (employee_id, work_date, kind)
 );
 CREATE INDEX IF NOT EXISTS idx_att_date ON attendance (work_date);
 CREATE INDEX IF NOT EXISTS idx_att_emp ON attendance (employee_id, work_date);
 
+CREATE TABLE IF NOT EXISTS attendance_photos (
+  attendance_id integer PRIMARY KEY REFERENCES attendance(id) ON DELETE CASCADE,
+  mime text NOT NULL,
+  sha256 text NOT NULL,
+  byte_size integer NOT NULL,
+  data bytea NOT NULL,
+  created_at text NOT NULL
+);
+
+CREATE TABLE IF NOT EXISTS requests (
+  id integer GENERATED BY DEFAULT AS IDENTITY PRIMARY KEY,
+  employee_id integer NOT NULL REFERENCES employees(id),
+  kind text NOT NULL CHECK (kind IN ('overtime','field')),
+  work_date text NOT NULL,
+  minutes integer,
+  note text,
+  status text NOT NULL DEFAULT 'pending' CHECK (status IN ('pending','approved','rejected')),
+  created_at text NOT NULL,
+  decided_by text,
+  decided_at text,
+  decision_reason text
+);
+CREATE INDEX IF NOT EXISTS idx_req_emp ON requests (employee_id, work_date);
+CREATE INDEX IF NOT EXISTS idx_req_status ON requests (status);
+
+CREATE TABLE IF NOT EXISTS app_secrets (
+  name text PRIMARY KEY,
+  value text NOT NULL
+);
+
 CREATE TABLE IF NOT EXISTS payroll_rules (
-  id INTEGER PRIMARY KEY AUTOINCREMENT,
-  version TEXT NOT NULL,
-  rev TEXT NOT NULL,
-  effective_from TEXT NOT NULL,
-  rules_json TEXT NOT NULL,
-  fingerprint TEXT NOT NULL,
-  created_at TEXT NOT NULL,
-  created_by TEXT
+  id integer GENERATED BY DEFAULT AS IDENTITY PRIMARY KEY,
+  version text NOT NULL,
+  rev text NOT NULL,
+  effective_from text NOT NULL,
+  rules_json text NOT NULL,
+  fingerprint text NOT NULL,
+  created_at text NOT NULL,
+  created_by text
 );
 
 CREATE TABLE IF NOT EXISTS payroll_runs (
-  id INTEGER PRIMARY KEY AUTOINCREMENT,
-  period TEXT NOT NULL,
-  rule_id INTEGER NOT NULL REFERENCES payroll_rules(id),
-  rule_version TEXT NOT NULL,
-  rule_fingerprint TEXT NOT NULL,
-  rules_json TEXT NOT NULL,
-  workdays INTEGER NOT NULL,
-  employees_count INTEGER NOT NULL,
-  totals_json TEXT NOT NULL,
-  computed_at TEXT NOT NULL,
-  computed_by TEXT NOT NULL
+  id integer GENERATED BY DEFAULT AS IDENTITY PRIMARY KEY,
+  period text NOT NULL,
+  rule_id integer NOT NULL REFERENCES payroll_rules(id),
+  rule_version text NOT NULL,
+  rule_fingerprint text NOT NULL,
+  rules_json text NOT NULL,
+  workdays integer NOT NULL,
+  employees_count integer NOT NULL,
+  totals_json text NOT NULL,
+  computed_at text NOT NULL,
+  computed_by text NOT NULL
 );
 
 CREATE TABLE IF NOT EXISTS payroll_lines (
-  id INTEGER PRIMARY KEY AUTOINCREMENT,
-  run_id INTEGER NOT NULL REFERENCES payroll_runs(id) ON DELETE CASCADE,
-  employee_id INTEGER NOT NULL REFERENCES employees(id),
-  basic INTEGER NOT NULL,
-  allowances INTEGER NOT NULL,
-  gross INTEGER NOT NULL,
-  present_days INTEGER NOT NULL,
-  absence_days INTEGER NOT NULL,
-  late_minutes INTEGER NOT NULL,
-  overtime_minutes INTEGER NOT NULL,
-  overtime_amount INTEGER NOT NULL,
-  late_deduction INTEGER NOT NULL,
-  absence_deduction INTEGER NOT NULL,
-  net INTEGER NOT NULL,
-  status TEXT NOT NULL,
-  flags_json TEXT NOT NULL,
+  id integer GENERATED BY DEFAULT AS IDENTITY PRIMARY KEY,
+  run_id integer NOT NULL REFERENCES payroll_runs(id) ON DELETE CASCADE,
+  employee_id integer NOT NULL REFERENCES employees(id),
+  basic integer NOT NULL,
+  allowances integer NOT NULL,
+  gross integer NOT NULL,
+  present_days integer NOT NULL,
+  absence_days integer NOT NULL,
+  late_minutes integer NOT NULL,
+  overtime_minutes integer NOT NULL,
+  overtime_amount integer NOT NULL,
+  late_deduction integer NOT NULL,
+  absence_deduction integer NOT NULL,
+  net integer NOT NULL,
+  status text NOT NULL,
+  flags_json text NOT NULL,
   UNIQUE (run_id, employee_id)
 );
 
 CREATE TABLE IF NOT EXISTS audit_log (
-  id INTEGER PRIMARY KEY AUTOINCREMENT,
-  ts TEXT NOT NULL,
-  actor TEXT NOT NULL,
-  action TEXT NOT NULL,
-  detail TEXT
+  id integer GENERATED BY DEFAULT AS IDENTITY PRIMARY KEY,
+  ts text NOT NULL,
+  actor text NOT NULL,
+  action text NOT NULL,
+  detail text
 );
 `);
 
 function audit(actor, action, detail) {
-  db.prepare('INSERT INTO audit_log (ts, actor, action, detail) VALUES (?,?,?,?)')
-    .run(new Date().toISOString(), actor, action, detail ? String(detail) : null);
+  db.prepare('INSERT INTO audit_log (ts, actor, action, detail) VALUES (?,?,?,?)').run(
+    new Date().toISOString(),
+    actor,
+    action,
+    detail ? String(detail) : null
+  );
 }
 
-/* مفتاح توقيع الكوكيز — يُولَّد مرة واحدة ويبقى على السيرفر */
+/* مفتاح توقيع الكوكيز — يُحفظ في قاعدة البيانات فيبقى صالحاً بعد إعادة النشر */
 function secretKey() {
-  const file = path.join(DATA_DIR, 'secret.key');
-  if (!fs.existsSync(file)) {
-    fs.writeFileSync(file, crypto.randomBytes(48).toString('hex'), { mode: 0o600 });
-  }
-  return fs.readFileSync(file, 'utf8').trim();
+  const row = db.prepare('SELECT value FROM app_secrets WHERE name = ?').get('cookie_secret');
+  if (row && row.value) return row.value;
+  const value = crypto.randomBytes(48).toString('hex');
+  db.prepare('INSERT INTO app_secrets (name, value) VALUES (?,?) ON CONFLICT (name) DO NOTHING').run(
+    'cookie_secret',
+    value
+  );
+  const again = db.prepare('SELECT value FROM app_secrets WHERE name = ?').get('cookie_secret');
+  return again && again.value ? again.value : value;
 }
 
-module.exports = { db, DATA_DIR, PHOTO_DIR, DB_PATH, audit, secretKey };
+/* ---------- الصور ---------- */
+function savePhoto(attendanceId, buffer, mime, sha) {
+  const row = db
+    .prepare('SELECT sha256, byte_size FROM attendance_photos WHERE attendance_id = ?')
+    .get(attendanceId);
+  if (row && row.sha256 === sha && Number(row.byte_size) === buffer.length) return;
+  db.prepare(
+    `INSERT INTO attendance_photos (attendance_id, mime, sha256, byte_size, data, created_at)
+     VALUES (?,?,?,?,?,?)
+     ON CONFLICT (attendance_id) DO UPDATE
+       SET mime = EXCLUDED.mime, sha256 = EXCLUDED.sha256,
+           byte_size = EXCLUDED.byte_size, data = EXCLUDED.data, created_at = EXCLUDED.created_at`
+  ).run(attendanceId, mime || 'image/jpeg', sha, buffer.length, buffer, new Date().toISOString());
+}
+
+function readPhoto(attendanceId) {
+  const row = db
+    .prepare('SELECT mime, sha256, byte_size, data FROM attendance_photos WHERE attendance_id = ?')
+    .get(attendanceId);
+  if (row && row.data && !Buffer.isBuffer(row.data)) row.data = Buffer.from(row.data);
+  return row;
+}
+
+module.exports = {
+  db,
+  DATA_DIR,
+  PHOTO_DIR,
+  DB_PATH,
+  audit,
+  secretKey,
+  savePhoto,
+  readPhoto
+};
