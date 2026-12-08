@@ -1,0 +1,19 @@
+{
+  "name": "kader-employee",
+  "version": "0.2.0",
+  "private": true,
+  "description": "كادر — تطبيق الموظف: حضور وانصراف من الموبايل، بيتوصل بسيرفر الشركة",
+  "main": "server.js",
+  "scripts": {
+    "start": "node server.js",
+    "tunnel": "node scripts/tunnel.js",
+    "smoke": "bash scripts/smoke-test.sh"
+  },
+  "engines": {
+    "node": ">=20"
+  },
+  "dependencies": {
+    "express": "^4.21.2",
+    "qrcode-terminal": "^0.12.0"
+  }
+}

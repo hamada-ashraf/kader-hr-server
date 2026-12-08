@@ -1,0 +1,749 @@
+'use strict';
+/* كادر — سيرفر الحضور والمرتبات
+   تطبيق واحد + قاعدة بيانات SQLite محلية + صور على القرص. */
+
+const path = require('path');
+const fs = require('fs');
+const crypto = require('crypto');
+const express = require('express');
+
+const { db, DATA_DIR, PHOTO_DIR, DB_PATH, audit } = require('./lib/db');
+const auth = require('./lib/auth');
+const T = require('./lib/time');
+const payroll = require('./lib/payroll');
+const seedLib = require('./lib/seed');
+const { adminPage, adminLoginPage } = require('./views/render');
+
+const PORT = Number(process.env.PORT || 4000);
+const HOST = process.env.HOST || '0.0.0.0';
+const ROOT = __dirname;
+
+const app = express();
+app.disable('x-powered-by');
+app.use(express.json({ limit: '6mb' }));
+app.use(express.urlencoded({ extended: false, limit: '1mb' }));
+/* قراءة الكوكيز بدون أي مكتبة إضافية */
+app.use((req, res, next) => {
+  req.cookies = {};
+  const header = req.headers.cookie;
+  if (header) {
+    for (const part of header.split(';')) {
+      const i = part.indexOf('=');
+      if (i > 0) {
+        const k = part.slice(0, i).trim();
+        const v = part.slice(i + 1).trim();
+        try { req.cookies[k] = decodeURIComponent(v); } catch (e) { req.cookies[k] = v; }
+      }
+    }
+  }
+  next();
+});
+app.use('/static', express.static(path.join(ROOT, 'public'), { maxAge: '1h' }));
+app.use('/vendor', express.static(path.join(ROOT, 'public/vendor'), { maxAge: '7d' }));
+
+/* ---------- أدوات ---------- */
+function haversine(aLat, aLng, bLat, bLng) {
+  const R = 6371000;
+  const toR = x => x * Math.PI / 180;
+  const dLat = toR(bLat - aLat), dLng = toR(bLng - aLng);
+  const h = Math.sin(dLat / 2) ** 2 + Math.cos(toR(aLat)) * Math.cos(toR(bLat)) * Math.sin(dLng / 2) ** 2;
+  return Math.round(2 * R * Math.asin(Math.sqrt(h)));
+}
+
+function company() {
+  return db.prepare('SELECT * FROM company WHERE id = 1').get();
+}
+function branches() {
+  return db.prepare('SELECT * FROM branches ORDER BY id').all();
+}
+/* بيانات الموظف اللي تتطلع للتطبيق — من غير أي هاش أو ملح */
+function publicEmployee(emp) {
+  return {
+    id: emp.id, code: emp.code, name: emp.name, dept: emp.dept, title: emp.title,
+    branch_id: emp.branch_id, hire_date: emp.hire_date, contract: emp.contract,
+    shift: emp.shift, status: emp.status, phone: emp.phone
+  };
+}
+
+function branchOf(id) {
+  return db.prepare('SELECT * FROM branches WHERE id = ?').get(id);
+}
+function shiftBounds(rules, shift) {
+  const s = rules.shiftStart[shift] || rules.shiftStart['صباحي'];
+  const e = rules.shiftEnd[shift] || rules.shiftEnd['صباحي'];
+  return { start: T.hhmm(s), end: T.hhmm(e), label: `${T.timeStr(T.hhmm(s))} — ${T.timeStr(T.hhmm(e))}` };
+}
+
+function requireEmployee(req, res, next) {
+  const s = auth.readSession(req);
+  if (!s || s.kind !== 'employee') return res.redirect('/login');
+  req.auth = s;
+  next();
+}
+function requireHr(req, res, next) {
+  const s = auth.readSession(req);
+  if (!s || s.kind !== 'hr') return res.redirect('/admin/login');
+  req.auth = s;
+  next();
+}
+function apiEmployee(req, res, next) {
+  const s = auth.readSession(req);
+  if (!s || s.kind !== 'employee') return res.status(401).json({ error: 'unauthorized' });
+  req.auth = s;
+  next();
+}
+function apiHr(req, res, next) {
+  const s = auth.readSession(req);
+  if (!s || s.kind !== 'hr') return res.status(401).json({ error: 'unauthorized' });
+  req.auth = s;
+  next();
+}
+/* كل طلب كتابة من الواجهة لازم يحمل هذا الهيدر */
+function sameOrigin(req, res, next) {
+  if (req.method === 'GET' || req.method === 'HEAD') return next();
+  if (req.get('x-kdr-request') !== '1') return res.status(400).json({ error: 'missing_request_header' });
+  next();
+}
+app.use('/api', sameOrigin);
+
+/* ================= واجهة الموظف (API للتطبيق المنفصل) ================= */
+
+app.get('/api/health', (req, res) => {
+  const c = company();
+  res.json({
+    ok: true,
+    product: 'kader-company',
+    company: { name: c.name, hq: c.hq },
+    serverTime: new Date().toISOString()
+  });
+});
+
+app.post('/api/login', (req, res) => {
+  const code = String(req.body.code || '').trim().toUpperCase();
+  const pin = String(req.body.pin || '').trim();
+  if (!code || !pin) return res.status(400).json({ error: 'missing' });
+  const key = 'emp:' + (req.ip || '') + ':' + code;
+  if (auth.tooManyAttempts(key)) return res.status(429).json({ error: 'too_many' });
+
+  const emp = db.prepare('SELECT * FROM employees WHERE code = ?').get(code);
+  if (!emp || !auth.checkSecret(pin, emp.pin_salt, emp.pin_hash)) {
+    audit('employee:' + code, 'login.failed', req.ip);
+    return res.status(401).json({ error: 'bad_credentials' });
+  }
+  auth.clearAttempts(key);
+  const session = auth.createSession('employee', emp.id, req);
+  auth.setSessionCookie(res, session);
+  audit('employee:' + emp.code, 'login.ok', req.ip);
+  res.json({ ok: true, redirect: '/' });
+});
+
+app.post('/api/logout', (req, res) => {
+  auth.destroySession(req, res);
+  res.json({ ok: true });
+});
+
+/* قراءة الموقع والصورة من الطلب — نفس التحقق في الحضور والانصراف */
+function readCapture(req) {
+  const lat = Number(req.body.lat), lng = Number(req.body.lng);
+  const accuracy = Number(req.body.accuracy);
+  const photo = String(req.body.photo || '');
+
+  if (!Number.isFinite(lat) || !Number.isFinite(lng) || Math.abs(lat) > 90 || Math.abs(lng) > 180) {
+    return { error: { status: 400, body: { error: 'bad_location', message: 'إحداثيات الموقع غير صالحة' } } };
+  }
+  if (!/^data:image\/(jpeg|jpg|png);base64,[A-Za-z0-9+/=]+$/.test(photo)) {
+    return { error: { status: 400, body: { error: 'bad_photo', message: 'صورة التسجيل مطلوبة' } } };
+  }
+
+  const bytes = Buffer.from(photo.split(',')[1], 'base64');
+  if (bytes.length < 2000) return { error: { status: 400, body: { error: 'photo_too_small', message: 'الصورة غير صالحة' } } };
+  if (bytes.length > 3 * 1024 * 1024) return { error: { status: 413, body: { error: 'photo_too_large', message: 'حجم الصورة أكبر من المسموح' } } };
+
+  return { lat, lng, accuracy, bytes };
+}
+
+/* الصورة كملف على القرص، والبصمة في قاعدة البيانات */
+function saveCapturePhoto(emp, workDate, bytes, tag, stamp) {
+  const sha = crypto.createHash('sha256').update(bytes).digest('hex');
+  const dayDir = path.join(PHOTO_DIR, workDate);
+  fs.mkdirSync(dayDir, { recursive: true });
+  const fileName = `${emp.code}-${tag}-${stamp}-${crypto.randomBytes(4).toString('hex')}.jpg`;
+  const absPath = path.join(dayDir, fileName);
+  fs.writeFileSync(absPath, bytes, { mode: 0o600 });
+  return { sha, absPath, relPath: path.join('photos', workDate, fileName).split(path.sep).join('/') };
+}
+
+app.get('/', (req, res) => res.redirect('/admin'));
+
+app.get('/api/employee/session', requireEmployee, (req, res) => {
+  const emp = req.auth.employee;
+  const rule = payroll.activeRule().rules;
+  const branch = branchOf(emp.branch_id);
+  const now = new Date();
+  const wd = T.workDate(now);
+  const bounds = shiftBounds(rule, emp.shift);
+  const pick = db.prepare('SELECT * FROM attendance WHERE employee_id = ? AND work_date = ? AND kind = ?');
+  const today = pick.get(emp.id, wd, 'in');
+  const outRec = pick.get(emp.id, wd, 'out');
+  const minutes = T.minutesOfDay(now);
+  res.json({
+    company: company(),
+    employee: publicEmployee(emp),
+    branch,
+    now: {
+      iso: now.toISOString(),
+      time: T.timeAr(minutes),
+      date: T.dateTimeAr(now),
+      workDate: wd
+    },
+    shift: bounds,
+    late: minutes > bounds.start + rule.graceMinutes,
+    serverIso: now.toISOString(),
+    today: today ? {
+      id: today.id,
+      time: T.timeAr(T.parts(new Date(today.server_ts)).H * 60 + T.parts(new Date(today.server_ts)).M),
+      distance: today.distance_m,
+      inside: !!today.inside_geofence,
+      lateMin: today.late_min,
+      photo: !!today.photo_path
+    } : null,
+    out: outRec ? {
+      id: outRec.id,
+      time: T.timeAr(T.parts(new Date(outRec.server_ts)).H * 60 + T.parts(new Date(outRec.server_ts)).M),
+      distance: outRec.distance_m,
+      inside: !!outRec.inside_geofence,
+      photo: !!outRec.photo_path,
+      workedMin: Math.max(0, Math.round((new Date(outRec.server_ts) - new Date(today.server_ts)) / 60000)),
+      earlyMin: Math.max(0, bounds.end - (T.parts(new Date(outRec.server_ts)).H * 60 + T.parts(new Date(outRec.server_ts)).M)),
+      overtimeMin: Math.max(0, (T.parts(new Date(outRec.server_ts)).H * 60 + T.parts(new Date(outRec.server_ts)).M) - bounds.end)
+    } : null
+  });
+});
+
+app.post('/api/checkin', apiEmployee, (req, res) => {
+  const emp = req.auth.employee;
+  const branch = branchOf(emp.branch_id);
+  const rule = payroll.activeRule().rules;
+
+  const cap = readCapture(req);
+  if (cap.error) return res.status(cap.error.status).json(cap.error.body);
+  const { lat, lng, accuracy, bytes } = cap;
+
+  const now = new Date();
+  const wd = T.workDate(now);
+  const existing = db.prepare('SELECT * FROM attendance WHERE employee_id = ? AND work_date = ? AND kind = ?')
+    .get(emp.id, wd, 'in');
+  if (existing) {
+    return res.status(409).json({
+      error: 'already_checked_in',
+      message: 'سجلت حضورك النهاردة بالفعل',
+      record: { id: existing.id, serverTs: existing.server_ts }
+    });
+  }
+
+  const distance = haversine(lat, lng, branch.lat, branch.lng);
+  const inside = distance <= branch.radius_m ? 1 : 0;
+  const bounds = shiftBounds(rule, emp.shift);
+  const inMin = T.minutesOfDay(now);
+  const lateMin = Math.max(0, inMin - bounds.start);
+  const shot = saveCapturePhoto(emp, wd, bytes, 'in', now.getTime());
+  const sha = shot.sha;
+  const absPath = shot.absPath;
+  const relPath = shot.relPath;
+
+  const note = accuracy > 200 ? 'دقة موقع ضعيفة (أكثر من ٢٠٠ متر)' : null;
+  let info;
+  try {
+    info = db.prepare(`INSERT INTO attendance
+      (employee_id, kind, work_date, server_ts, lat, lng, accuracy_m, distance_m, inside_geofence,
+       photo_path, photo_sha256, photo_bytes, device_ua, ip, source, late_min, note)
+      VALUES (?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?)`)
+      .run(emp.id, 'in', wd, now.toISOString(), lat, lng, accuracy, distance, inside,
+        relPath, sha, bytes.length, String(req.get('user-agent') || '').slice(0, 300),
+        req.ip, 'app', lateMin, note);
+  } catch (err) {
+    fs.unlinkSync(absPath);
+    throw err;
+  }
+
+  audit('employee:' + emp.code, 'attendance.checkin',
+    `id=${info.lastInsertRowid} date=${wd} distance=${distance}m inside=${inside} photo=${sha.slice(0, 12)}`);
+
+  res.json({
+    ok: true,
+    record: {
+      id: info.lastInsertRowid,
+      serverTs: now.toISOString(),
+      time: T.timeAr(inMin),
+      distance,
+      inside: !!inside,
+      radius: branch.radius_m,
+      lateMin,
+      photoUrl: '/media/attendance/' + info.lastInsertRowid,
+      sha256: sha
+    }
+  });
+});
+
+app.post('/api/checkout', apiEmployee, (req, res) => {
+  const emp = req.auth.employee;
+  const branch = branchOf(emp.branch_id);
+  const rule = payroll.activeRule().rules;
+
+  const cap = readCapture(req);
+  if (cap.error) return res.status(cap.error.status).json(cap.error.body);
+  const { lat, lng, accuracy, bytes } = cap;
+
+  const now = new Date();
+  const wd = T.workDate(now);
+  const pick = db.prepare('SELECT * FROM attendance WHERE employee_id = ? AND work_date = ? AND kind = ?');
+  const inRec = pick.get(emp.id, wd, 'in');
+  const outRec = pick.get(emp.id, wd, 'out');
+
+  if (!inRec) {
+    return res.status(409).json({
+      error: 'not_checked_in',
+      message: 'مسجّلتش حضورك النهاردة — سجّل الحضور الأول'
+    });
+  }
+  if (outRec) {
+    return res.status(409).json({
+      error: 'already_checked_out',
+      message: 'سجلت انصرافك النهاردة بالفعل',
+      record: { id: outRec.id, serverTs: outRec.server_ts }
+    });
+  }
+
+  const distance = haversine(lat, lng, branch.lat, branch.lng);
+  const inside = distance <= branch.radius_m ? 1 : 0;
+  const bounds = shiftBounds(rule, emp.shift);
+  const outMin = T.minutesOfDay(now);
+  const earlyMin = Math.max(0, bounds.end - outMin);
+  const overtimeMin = Math.max(0, outMin - bounds.end);
+  const workedMin = Math.max(0, Math.round((now.getTime() - new Date(inRec.server_ts).getTime()) / 60000));
+
+  const shot = saveCapturePhoto(emp, wd, bytes, 'out', now.getTime());
+
+  const notes = [];
+  if (accuracy > 200) notes.push('دقة موقع ضعيفة (أكثر من ٢٠٠ متر)');
+  if (overtimeMin > 0) notes.push('انصراف بعد نهاية الوردية بـ ' + overtimeMin + ' دقيقة');
+  if (earlyMin > 0) notes.push('انصراف قبل نهاية الوردية بـ ' + earlyMin + ' دقيقة');
+  const note = notes.length ? notes.join(' — ') : null;
+
+  let info;
+  try {
+    info = db.prepare(`INSERT INTO attendance
+      (employee_id, kind, work_date, server_ts, lat, lng, accuracy_m, distance_m, inside_geofence,
+       photo_path, photo_sha256, photo_bytes, device_ua, ip, source, late_min, note)
+      VALUES (?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?)`)
+      .run(emp.id, 'out', wd, now.toISOString(), lat, lng, accuracy, distance, inside,
+        shot.relPath, shot.sha, bytes.length, String(req.get('user-agent') || '').slice(0, 300),
+        req.ip, 'app', 0, note);
+  } catch (err) {
+    fs.unlinkSync(shot.absPath);
+    throw err;
+  }
+
+  audit('employee:' + emp.code, 'attendance.checkout',
+    `id=${info.lastInsertRowid} date=${wd} distance=${distance}m inside=${inside} worked=${workedMin}m overtime=${overtimeMin}m photo=${shot.sha.slice(0, 12)}`);
+
+  res.json({
+    ok: true,
+    record: {
+      id: info.lastInsertRowid,
+      kind: 'out',
+      serverTs: now.toISOString(),
+      time: T.timeAr(outMin),
+      distance,
+      inside: !!inside,
+      radius: branch.radius_m,
+      workedMin,
+      earlyMin,
+      overtimeMin,
+      photoUrl: '/media/attendance/' + info.lastInsertRowid,
+      sha256: shot.sha
+    }
+  });
+});
+
+app.get('/api/employee/records', requireEmployee, (req, res) => {
+  const emp = req.auth.employee;
+  const rule = payroll.activeRule().rules;
+  const branch = branchOf(emp.branch_id);
+  const rows = db.prepare(`SELECT * FROM attendance WHERE employee_id = ? ORDER BY work_date DESC LIMIT 40`).all(emp.id);
+  const byDate = new Map();
+  for (const r of rows) {
+    if (!byDate.has(r.work_date)) byDate.set(r.work_date, {});
+    byDate.get(r.work_date)[r.kind] = r;
+  }
+  const list = [...byDate.entries()].map(([date, rec]) => {
+    const inRec = rec.in, outRec = rec.out;
+    const state = !inRec ? 'absent'
+      : inRec.inside_geofence === 0 ? 'outside'
+        : inRec.late_min > rule.graceMinutes ? 'late' : 'present';
+    return {
+      date,
+      dateAr: T.dateAr(date),
+      inTime: inRec ? T.timeAr(T.parts(new Date(inRec.server_ts)).H * 60 + T.parts(new Date(inRec.server_ts)).M) : null,
+      outTime: outRec ? T.timeAr(T.parts(new Date(outRec.server_ts)).H * 60 + T.parts(new Date(outRec.server_ts)).M) : null,
+      distance: inRec ? inRec.distance_m : null,
+      state,
+      source: inRec ? inRec.source : 'seed',
+      id: inRec ? inRec.id : null
+    };
+  });
+  res.json({ records: list });
+});
+
+app.get('/api/employee/payslip', requireEmployee, (req, res) => {
+  const emp = req.auth.employee;
+  const branch = branchOf(emp.branch_id);
+  const run = db.prepare('SELECT * FROM payroll_runs ORDER BY id DESC LIMIT 1').get();
+  let line = null, runInfo = null;
+  if (run) {
+    line = db.prepare('SELECT * FROM payroll_lines WHERE run_id = ? AND employee_id = ?').get(run.id, emp.id);
+    runInfo = {
+      period: run.period,
+      label: T.periodLabel(run.period),
+      stamp: `${run.rule_version} · #${run.rule_fingerprint}`,
+      computedAt: T.dateTimeAr(new Date(run.computed_at)),
+      workdays: run.workdays
+    };
+  }
+  res.json({ line, runInfo });
+});
+
+app.get('/api/employee/me', requireEmployee, (req, res) => {
+  const emp = req.auth.employee;
+  const branch = branchOf(emp.branch_id);
+  res.json({
+    company: company(),
+    employee: publicEmployee(emp),
+    branch,
+    now: { time: T.timeAr(T.minutesOfDay()), date: T.dateTimeAr() },
+    shift: shiftBounds(payroll.activeRule().rules, emp.shift)
+  });
+});
+
+/* ---------- الصور: متاحة للموظف صاحبها أو للموارد البشرية فقط ---------- */
+app.get('/media/attendance/:id', (req, res) => {
+  const s = auth.readSession(req);
+  if (!s) return res.status(401).send('unauthorized');
+  const rec = db.prepare('SELECT * FROM attendance WHERE id = ?').get(Number(req.params.id));
+  if (!rec) return res.status(404).send('not found');
+  if (s.kind === 'employee' && s.employee.id !== rec.employee_id) return res.status(403).send('forbidden');
+  if (!rec.photo_path) return res.status(404).send('no photo');
+  const abs = path.join(DATA_DIR, rec.photo_path);
+  if (!fs.existsSync(abs)) return res.status(404).send('missing file');
+  res.setHeader('Cache-Control', 'private, max-age=0, no-store');
+  res.type('image/jpeg').send(fs.readFileSync(abs));
+});
+
+/* ================= واجهة الموارد البشرية ================= */
+
+app.get('/admin/login', (req, res) => {
+  const s = auth.readSession(req);
+  if (s && s.kind === 'hr') return res.redirect('/admin');
+  res.type('html').send(adminLoginPage({ company: company() }));
+});
+
+app.post('/api/admin/login', (req, res) => {
+  const email = String(req.body.email || '').trim().toLowerCase();
+  const password = String(req.body.password || '');
+  if (!email || !password) return res.status(400).json({ error: 'missing' });
+  const key = 'hr:' + (req.ip || '') + ':' + email;
+  if (auth.tooManyAttempts(key)) return res.status(429).json({ error: 'too_many' });
+
+  const user = db.prepare('SELECT * FROM hr_users WHERE lower(email) = ?').get(email);
+  if (!user || !auth.checkSecret(password, user.password_salt, user.password_hash)) {
+    audit('hr:' + email, 'login.failed', req.ip);
+    return res.status(401).json({ error: 'bad_credentials' });
+  }
+  auth.clearAttempts(key);
+  const session = auth.createSession('hr', user.id, req);
+  auth.setSessionCookie(res, session);
+  audit('hr:' + user.email, 'login.ok', req.ip);
+  res.json({ ok: true, redirect: '/admin' });
+});
+
+app.get('/admin', requireHr, (req, res) => {
+  res.type('html').send(adminPage({
+    company: company(),
+    hr: req.auth.hr,
+    serverNow: { iso: new Date().toISOString(), time: T.timeStr(T.minutesOfDay()), dateAr: T.dateTimeAr() }
+  }));
+});
+
+/* ---------- بيانات لوحة التحكم ---------- */
+app.get('/api/admin/dashboard', apiHr, (req, res) => {
+  const rule = payroll.activeRule();
+  const today = T.workDate();
+  const employees = db.prepare(`SELECT e.*, b.name AS branch_name, b.radius_m
+                                FROM employees e JOIN branches b ON b.id = e.branch_id
+                                WHERE e.status IN ('active','trial') ORDER BY e.code`).all();
+  const ins = db.prepare(`SELECT * FROM attendance WHERE kind='in' AND work_date = ?`).all(today);
+  const byEmp = new Map(ins.map(r => [r.employee_id, r]));
+
+  const counts = { present: 0, late: 0, absent: 0, outside: 0, total: employees.length };
+  for (const e of employees) {
+    const r = byEmp.get(e.id);
+    if (!r) { counts.absent++; continue; }
+    if (r.inside_geofence === 0) counts.outside++;
+    else if (r.late_min > rule.rules.graceMinutes) counts.late++;
+    else counts.present++;
+  }
+
+  const recent = ins
+    .sort((a, b) => new Date(b.server_ts) - new Date(a.server_ts))
+    .slice(0, 6)
+    .map(r => {
+      const e = employees.find(x => x.id === r.employee_id);
+      const p = T.parts(new Date(r.server_ts));
+      return {
+        id: r.id,
+        code: e.code,
+        name: e.name,
+        time: T.timeStr(p.H * 60 + p.M),
+        branch: e.branch_name,
+        distance: r.distance_m,
+        state: r.inside_geofence === 0 ? 'outside' : (r.late_min > rule.rules.graceMinutes ? 'late' : 'present'),
+        hasPhoto: !!r.photo_path
+      };
+    });
+
+  /* آخر ٧ أيام عمل */
+  const week = [];
+  let cursor = new Date(Date.now());
+  while (week.length < 7) {
+    const wd = T.workDate(cursor);
+    const p = T.parts(cursor);
+    const dow = new Date(Date.UTC(p.y, p.m - 1, p.d)).getUTCDay();
+    if (dow !== 5) {
+      const dayIns = db.prepare(`SELECT * FROM attendance WHERE kind='in' AND work_date = ?`).all(wd);
+      week.unshift({
+        date: wd,
+        dayName: T.AR_DAYS[dow],
+        present: dayIns.filter(r => r.inside_geofence === 1 && r.late_min <= rule.rules.graceMinutes).length,
+        late: dayIns.filter(r => r.late_min > rule.rules.graceMinutes).length
+      });
+    }
+    cursor = new Date(cursor.getTime() - 86400000);
+  }
+
+  const latest = payroll.latestRun();
+  let pay = null;
+  if (latest) {
+    const totals = JSON.parse(latest.run.totals_json);
+    pay = {
+      runId: latest.run.id,
+      period: latest.run.period,
+      label: T.periodLabel(latest.run.period),
+      stamp: `${latest.run.rule_version} · ${latest.run.rule_fingerprint}`,
+      computedAt: latest.run.computed_at,
+      totals,
+      review: latest.lines.filter(l => l.status === 'review').slice(0, 4)
+        .map(l => ({ name: l.name, net: l.net, flags: JSON.parse(l.flags_json) }))
+    };
+  }
+
+  res.json({
+    today: { date: today, dateAr: T.dateAr(today) },
+    employeesTotal: employees.length,
+    branches: branches().length,
+    depts: new Set(employees.map(e => e.dept)).size,
+    counts,
+    week,
+    recent,
+    payroll: pay,
+    rule: { version: rule.row.version, rev: rule.row.rev, fingerprint: rule.row.fingerprint, graceMinutes: rule.rules.graceMinutes }
+  });
+});
+
+/* ---------- سجل الحضور ---------- */
+app.get('/api/admin/attendance', apiHr, (req, res) => {
+  const date = /^\d{4}-\d{2}-\d{2}$/.test(String(req.query.date)) ? req.query.date : T.workDate();
+  const rule = payroll.activeRule().rules;
+  const employees = db.prepare(`SELECT e.*, b.name AS branch_name, b.radius_m
+                                FROM employees e JOIN branches b ON b.id = e.branch_id
+                                WHERE e.status IN ('active','trial') ORDER BY e.code`).all();
+  const recs = db.prepare(`SELECT * FROM attendance WHERE work_date = ?`).all(date);
+  const byEmp = new Map();
+  for (const r of recs) {
+    if (!byEmp.has(r.employee_id)) byEmp.set(r.employee_id, {});
+    byEmp.get(r.employee_id)[r.kind] = r;
+  }
+  const rows = employees.map(e => {
+    const pair = byEmp.get(e.id) || {};
+    const inRec = pair.in, outRec = pair.out;
+    const p = inRec ? T.parts(new Date(inRec.server_ts)) : null;
+    const q = outRec ? T.parts(new Date(outRec.server_ts)) : null;
+    const state = !inRec ? 'absent'
+      : inRec.inside_geofence === 0 ? 'outside'
+        : inRec.late_min > rule.graceMinutes ? 'late' : 'present';
+    return {
+      id: inRec ? inRec.id : null,
+      code: e.code,
+      name: e.name,
+      dept: e.dept,
+      branch: e.branch_name,
+      radius: e.radius_m,
+      inTime: p ? T.timeStr(p.H * 60 + p.M) : null,
+      outTime: q ? T.timeStr(q.H * 60 + q.M) : null,
+      lateMin: inRec ? inRec.late_min : 0,
+      distance: inRec ? inRec.distance_m : null,
+      inside: inRec ? !!inRec.inside_geofence : null,
+      accuracy: inRec ? inRec.accuracy_m : null,
+      hasPhoto: !!(inRec && inRec.photo_path),
+      source: inRec ? inRec.source : null,
+      state
+    };
+  });
+  const counts = { all: rows.length, present: 0, late: 0, absent: 0, outside: 0 };
+  for (const r of rows) counts[r.state] = (counts[r.state] || 0) + 1;
+  res.json({
+    date,
+    dateAr: T.dateAr(date),
+    isToday: date === T.workDate(),
+    counts,
+    rows
+  });
+});
+
+app.get('/api/admin/attendance/:id', apiHr, (req, res) => {
+  const rec = db.prepare(`SELECT a.*, e.code, e.name, e.dept, e.title, e.shift, e.photo_path AS profile_photo,
+                                 b.name AS branch_name, b.radius_m
+                          FROM attendance a
+                          JOIN employees e ON e.id = a.employee_id
+                          JOIN branches b ON b.id = e.branch_id
+                          WHERE a.id = ?`).get(Number(req.params.id));
+  if (!rec) return res.status(404).json({ error: 'not_found' });
+
+  let integrity = null;
+  if (rec.photo_path) {
+    const abs = path.join(DATA_DIR, rec.photo_path);
+    if (fs.existsSync(abs)) {
+      const bytes = fs.readFileSync(abs);
+      const sha = crypto.createHash('sha256').update(bytes).digest('hex');
+      integrity = {
+        storedSha256: rec.photo_sha256,
+        fileSha256: sha,
+        matches: sha === rec.photo_sha256,
+        bytes: bytes.length
+      };
+    } else {
+      integrity = { storedSha256: rec.photo_sha256, missing: true };
+    }
+  }
+
+  const p = T.parts(new Date(rec.server_ts));
+  res.json({
+    record: {
+      id: rec.id,
+      kind: rec.kind,
+      workDate: rec.work_date,
+      dateAr: T.dateAr(rec.work_date),
+      serverTs: rec.server_ts,
+      serverTime: T.timeStr(p.H * 60 + p.M),
+      serverDate: T.dateTimeAr(new Date(rec.server_ts)),
+      lat: rec.lat,
+      lng: rec.lng,
+      accuracy: rec.accuracy_m,
+      distance: rec.distance_m,
+      inside: !!rec.inside_geofence,
+      lateMin: rec.late_min,
+      source: rec.source,
+      note: rec.note,
+      device: rec.device_ua,
+      ip: rec.ip,
+      photoUrl: rec.photo_path ? '/media/attendance/' + rec.id : null
+    },
+    employee: { code: rec.code, name: rec.name, dept: rec.dept, title: rec.title, shift: rec.shift },
+    branch: { name: rec.branch_name, radius: rec.radius_m },
+    integrity
+  });
+});
+
+/* ---------- المسير ---------- */
+app.get('/api/admin/payroll', apiHr, (req, res) => {
+  const periods = payroll.periods();
+  const period = /^\d{4}-\d{2}$/.test(String(req.query.period)) ? req.query.period : (periods[0] || T.periodOf());
+  const stored = payroll.latestRun(period);
+  const rule = payroll.activeRule();
+  const payload = {
+    period,
+    label: T.periodLabel(period),
+    periods,
+    rule: { version: rule.row.version, rev: rule.row.rev, fingerprint: rule.row.fingerprint, effectiveFrom: rule.row.effective_from, rules: rule.rules },
+    run: null
+  };
+  if (stored) {
+    payload.run = {
+      id: stored.run.id,
+      computedAt: stored.run.computed_at,
+      computedAtAr: T.dateTimeAr(new Date(stored.run.computed_at)),
+      computedBy: stored.run.computed_by,
+      ruleVersion: stored.run.rule_version,
+      ruleFingerprint: stored.run.rule_fingerprint,
+      workdays: stored.run.workdays,
+      employees: stored.run.employees_count,
+      totals: JSON.parse(stored.run.totals_json),
+      lines: stored.lines.map(l => ({
+        employeeId: l.employee_id,
+        code: l.code,
+        name: l.name,
+        dept: l.dept,
+        basic: l.basic,
+        allowances: l.allowances,
+        gross: l.gross,
+        presentDays: l.present_days,
+        absenceDays: l.absence_days,
+        lateMinutes: l.late_minutes,
+        overtimeMinutes: l.overtime_minutes,
+        overtimeAmount: l.overtime_amount,
+        lateDeduction: l.late_deduction,
+        absenceDeduction: l.absence_deduction,
+        net: l.net,
+        status: l.status,
+        flags: JSON.parse(l.flags_json)
+      }))
+    };
+  }
+  res.json(payload);
+});
+
+app.post('/api/admin/payroll/run', apiHr, (req, res) => {
+  const period = String(req.body.period || '');
+  if (!/^\d{4}-\d{2}$/.test(period)) return res.status(400).json({ error: 'bad_period' });
+  const rule = payroll.activeRule();
+  const computed = payroll.computePeriod(period, rule);
+  const runId = payroll.storeRun(computed, 'hr:' + req.auth.hr.email);
+  res.json({ ok: true, runId, period });
+});
+
+/* ---------- خطأ عام ---------- */
+app.use((err, req, res, next) => {
+  console.error('[kader]', err && err.message);
+  if (req.path.startsWith('/api/')) return res.status(500).json({ error: 'server_error' });
+  res.status(500).send('خطأ في السيرفر');
+});
+
+/* ---------- التشغيل ---------- */
+const seedResult = seedLib.seed();
+payroll.ensureDefaultRule('startup');
+
+app.listen(PORT, HOST, () => {
+  const c = company();
+  console.log('');
+  console.log('كادر — السيرفر شغال');
+  console.log('  التطبيق:      http://localhost:' + PORT + '/');
+  console.log('  الموارد البشرية: http://localhost:' + PORT + '/admin');
+  console.log('  قاعدة البيانات: ' + DB_PATH);
+  if (seedResult.seeded) {
+    console.log('');
+    console.log('  تم تجهيز بيانات الشركة التجريبية:');
+    console.log('    موظف تجريبي: ' + seedLib.EMPLOYEES[0].c + ' / PIN ' + seedLib.DEMO_PIN);
+    console.log('    موارد بشرية: ' + seedLib.DEMO_HR.email + ' / ' + seedLib.DEMO_HR.password);
+    console.log('    سجلات حضور تجريبية: ' + seedResult.attendance + ' سجل — ومسير ' + seedResult.payrollPeriod);
+  }
+  console.log('');
+});
