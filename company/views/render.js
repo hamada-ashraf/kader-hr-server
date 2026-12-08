@@ -89,8 +89,12 @@ function adminPage({ company, hr, serverNow }) {
       <div class="nav-group">الوقت</div>
       ${navItem('attendance', 'الحضور والانصراف', '<circle cx="12" cy="12" r="8.6"/><path d="M12 7.4V12l3.2 2"/>', '0')}
       ${navItem('requests', 'الطلبات', '<path d="M6 3h12v18l-3-2-3 2-3-2-3 2z" stroke-linejoin="round"/><path d="M9 8h6M9 12h6"/>', '0')}
+      <div class="nav-group">الناس</div>
+      ${navItem('employees', 'الموظفون', '<path d="M16 20v-2a4 4 0 00-4-4H7a4 4 0 00-4 4v2"/><circle cx="9.5" cy="8" r="3.4"/><path d="M17 11.5a3 3 0 100-6"/><path d="M21 20v-1.6a3.4 3.4 0 00-2.6-3.3"/>', '')}
       <div class="nav-group">المال</div>
       ${navItem('payroll', 'المرتبات', '<rect x="3" y="6" width="18" height="13" rx="3"/><path d="M3 10h18"/><circle cx="17" cy="14.5" r="1.2"/>')}
+      <div class="nav-group">النظام</div>
+      ${navItem('settings', 'الإعدادات', '<circle cx="12" cy="12" r="3.2"/><path d="M19.6 14.6a1.6 1.6 0 00.3 1.8l.1.1a2 2 0 11-2.8 2.8l-.1-.1a1.6 1.6 0 00-1.8-.3 1.6 1.6 0 00-1 1.5V21a2 2 0 11-4 0v-.1a1.6 1.6 0 00-1-1.5 1.6 1.6 0 00-1.8.3l-.1.1a2 2 0 11-2.8-2.8l.1-.1a1.6 1.6 0 00.3-1.8 1.6 1.6 0 00-1.5-1H3a2 2 0 110-4h.1a1.6 1.6 0 001.5-1 1.6 1.6 0 00-.3-1.8l-.1-.1a2 2 0 112.8-2.8l.1.1a1.6 1.6 0 001.8.3H9a1.6 1.6 0 001-1.5V3a2 2 0 114 0v.1a1.6 1.6 0 001 1.5 1.6 1.6 0 001.8-.3l.1-.1a2 2 0 112.8 2.8l-.1.1a1.6 1.6 0 00-.3 1.8V9a1.6 1.6 0 001.5 1H21a2 2 0 110 4h-.1a1.6 1.6 0 00-1.3 1z"/>', '')}
     </nav>
     <div class="side-foot">
       <div class="side-user">

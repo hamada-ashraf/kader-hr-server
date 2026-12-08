@@ -74,7 +74,9 @@
     dashboard: ['لوحة التحكم', 'الرئيسية — نظرة عامة على اليوم'],
     attendance: ['الحضور والانصراف', 'سجل الحضور المسجّل على السيرفر'],
     payroll: ['المرتبات', 'مسير محسوب من سجلات الحضور'],
-    requests: ['الطلبات', 'وقت إضافي وعمل ميداني — بانتظار قرار']
+    requests: ['الطلبات', 'وقت إضافي وعمل ميداني — بانتظار قرار'],
+    employees: ['الموظفون', 'إضافة موظف بكلمة سر خاصة به'],
+    settings: ['الإعدادات', 'الفروع ونطاق التسجيل وقواعد المرتبات']
   };
 
   async function go(view, patch) {
@@ -89,6 +91,8 @@
       if (view === 'dashboard') await renderDashboard();
       else if (view === 'attendance') await renderAttendance();
       else if (view === 'requests') await renderRequests();
+      else if (view === 'employees') await renderEmployees();
+      else if (view === 'settings') await renderSettings();
       else await renderPayroll();
     } catch (e) {
       $('view').innerHTML = `<div class="note" style="background:#FBEAE7;border-color:#F3D3CC;color:#8E2F20">تعذّر تحميل البيانات: ${e.message}</div>`;
@@ -482,6 +486,182 @@
       await renderRequests();
     } catch (e) {
       toast('تعذر تنفيذ القرار: ' + e.message);
+    }
+  };
+
+  /* ================= الإعدادات ================= */
+  async function renderSettings() {
+    const d = await api('/api/admin/settings');
+    state.data.settings = d;
+    const rule = d.rule;
+    const R = rule.rules;
+    const shifts = Object.keys(R.shiftStart || {});
+    const numField = (id, label, val, min, max, step) => `
+      <div class="fld"><label>${label}</label>
+        <input class="inp num" id="${id}" type="number" min="${min}" max="${max}" step="${step || 1}" value="${val}"></div>`;
+
+    $('view').innerHTML = `
+      <div class="card" style="margin-bottom:14px">
+        <div class="card-h"><h3>الفروع ونطاق التسجيل</h3><div class="sub">موقع الفرع والنطاق اللي الموظف لازم يسجّل من جواه</div></div>
+        <div class="card-b">
+          ${d.branches.map(b => `
+            <div style="border:1px solid var(--line);border-radius:12px;padding:12px;margin-bottom:10px">
+              <div class="grid g3" style="gap:10px">
+                <div class="fld"><label>اسم الفرع</label><input class="inp" id="br-${b.id}-name" value="${b.name}"></div>
+                <div class="fld"><label>المدينة</label><input class="inp" id="br-${b.id}-city" value="${b.city || ''}"></div>
+                <div class="fld"><label>نطاق التسجيل (متر)</label><input class="inp num" id="br-${b.id}-radius" type="number" min="30" max="5000" value="${b.radius_m}"></div>
+                <div class="fld"><label>خط العرض (lat)</label><input class="inp num" id="br-${b.id}-lat" value="${b.lat}"></div>
+                <div class="fld"><label>خط الطول (lng)</label><input class="inp num" id="br-${b.id}-lng" value="${b.lng}"></div>
+                <div class="fld" style="display:flex;align-items:flex-end"><button class="btn btn-primary" onclick="saveBranch('${b.id}')">حفظ الفرع</button></div>
+              </div>
+            </div>`).join('')}
+        </div>
+      </div>
+
+      <div class="card">
+        <div class="card-h"><h3>قواعد المرتبات</h3><div class="sub">نسخة ${rule.version} · ${rule.rev} · #${rule.fingerprint}</div>
+          <div class="spacer"></div><span class="hint">كل تعديل بينشئ نسخة جديدة، والمسيرات القديمة تفضل بنسختها</span></div>
+        <div class="card-b">
+          <div class="grid g4" style="gap:10px">
+            ${numField('rule-graceMinutes', 'سماح التأخير (دقيقة)', R.graceMinutes, 0, 120)}
+            ${numField('rule-workingHours', 'ساعات العمل اليومية', R.workingHours, 1, 24, 0.5)}
+            ${numField('rule-overtimeFactor', 'معامل الوقت الإضافي', R.overtimeFactor, 0.5, 5, 0.1)}
+            ${numField('rule-lateFactor', 'معامل خصم التأخير', R.lateFactor, 0.5, 5, 0.1)}
+            ${numField('rule-absenceFactor', 'معامل خصم الغياب', R.absenceFactor, 1, 5, 0.1)}
+            ${numField('rule-daysInMonth', 'أيام الشهر المحاسبية', R.daysInMonth, 20, 31)}
+            ${numField('rule-maxDeductionPct', 'أقصى نسبة خصم %', R.maxDeductionPct, 0, 100)}
+          </div>
+          <div class="grid g4" style="gap:10px;margin-top:12px">
+            ${shifts.map((sh, i) => `
+              <div class="fld"><label>بداية وردية ${sh}</label><input class="inp num" id="shift-${i}-start" value="${R.shiftStart[sh]}"></div>
+              <div class="fld"><label>نهاية وردية ${sh}</label><input class="inp num" id="shift-${i}-end" value="${R.shiftEnd[sh]}"></div>`).join('')}
+          </div>
+          <button class="btn btn-primary" style="margin-top:12px" onclick="saveRules()">حفظ القواعد</button>
+        </div>
+      </div>`;
+    window.__shifts = shifts;
+  }
+
+  window.saveBranch = async id => {
+    const val = k => (document.getElementById('br-' + id + '-' + k) || {}).value;
+    try {
+      await api('/api/admin/settings/branch', {
+        method: 'POST',
+        headers: { 'content-type': 'application/json', 'x-kdr-request': '1' },
+        body: JSON.stringify({
+          id,
+          name: val('name'),
+          city: val('city'),
+          lat: Number(val('lat')),
+          lng: Number(val('lng')),
+          radius: Number(val('radius'))
+        })
+      });
+      toast('تم حفظ بيانات الفرع');
+      await renderSettings();
+    } catch (e) {
+      toast('تعذر الحفظ: ' + e.message);
+    }
+  };
+
+  window.saveRules = async () => {
+    const val = id => Number((document.getElementById(id) || {}).value);
+    const shifts = window.__shifts || [];
+    const shiftStart = {}, shiftEnd = {};
+    shifts.forEach((sh, i) => {
+      shiftStart[sh] = (document.getElementById('shift-' + i + '-start') || {}).value;
+      shiftEnd[sh] = (document.getElementById('shift-' + i + '-end') || {}).value;
+    });
+    try {
+      const r = await api('/api/admin/settings/rules', {
+        method: 'POST',
+        headers: { 'content-type': 'application/json', 'x-kdr-request': '1' },
+        body: JSON.stringify({
+          graceMinutes: val('rule-graceMinutes'),
+          workingHours: val('rule-workingHours'),
+          overtimeFactor: val('rule-overtimeFactor'),
+          lateFactor: val('rule-lateFactor'),
+          absenceFactor: val('rule-absenceFactor'),
+          daysInMonth: val('rule-daysInMonth'),
+          maxDeductionPct: val('rule-maxDeductionPct'),
+          shiftStart, shiftEnd
+        })
+      });
+      toast('تم حفظ القواعد — نسخة ' + r.rule.rev);
+      await renderSettings();
+    } catch (e) {
+      toast('تعذر الحفظ: ' + e.message);
+    }
+  };
+
+  /* ================= الموظفون ================= */
+  async function renderEmployees() {
+    const d = await api('/api/admin/employees');
+    state.data.employees = d;
+    $('view').innerHTML = `
+      <div class="card">
+        <div class="card-h"><h3>الموظفون</h3><div class="sub">${d.employees.length} موظف</div><div class="spacer"></div>
+          <button class="btn btn-primary" onclick="openAddEmployee()">إضافة موظف</button></div>
+        <div class="card-b" style="padding-top:0">
+          <div class="table-wrap"><table class="resp">
+            <thead><tr><th>الموظف</th><th>الموبايل</th><th>الفرع</th><th>الوردية</th><th>الأساسي</th><th>البدلات</th><th>الحالة</th></tr></thead>
+            <tbody>
+            ${d.employees.map(e => `
+              <tr class="row">
+                <td data-label="الموظف"><div class="emp"><div class="av ${avClass(e.name)}">${initials(e.name)}</div>
+                  <div class="t"><b>${e.name}</b><span>${e.code}${e.dept ? ' · ' + e.dept : ''}</span></div></div></td>
+                <td data-label="الموبايل"><span class="tnum" dir="ltr">${e.phone || '—'}</span></td>
+                <td data-label="الفرع"><span style="font-size:11.5px">${e.branch}</span></td>
+                <td data-label="الوردية">${e.shift}</td>
+                <td data-label="الأساسي"><span class="num">${money(e.basic)}</span></td>
+                <td data-label="البدلات"><span class="num">${money(e.allowances)}</span></td>
+                <td data-label="الحالة"><span class="chip ${e.status === 'active' ? 'c-ok' : 'c-gray'}"><span class="d"></span>${e.status === 'active' ? 'على النظام' : e.status}</span></td>
+              </tr>`).join('')}
+            </tbody>
+          </table></div>
+        </div>
+      </div>`;
+  }
+
+  window.openAddEmployee = () => {
+    const d = state.data.employees || { branches: [], shifts: [] };
+    openDrawer('إضافة موظف', `
+      <div class="fld"><label>الاسم</label><input class="inp" id="ne-name" placeholder="الاسم الكامل"></div>
+      <div class="fld"><label>رقم الموبايل (هو اللي بيدخل بيه)</label><input class="inp" id="ne-phone" type="tel" inputmode="tel" placeholder="01xxxxxxxxx"></div>
+      <div class="fld"><label>القسم</label><input class="inp" id="ne-dept" placeholder="المبيعات"></div>
+      <div class="fld"><label>المسمى الوظيفي</label><input class="inp" id="ne-title" placeholder="مندوب مبيعات"></div>
+      <div class="fld"><label>الفرع</label><select class="inp" id="ne-branch">
+        ${(d.branches || []).map(b => `<option value="${b.id}">${b.name}</option>`).join('')}</select></div>
+      <div class="fld"><label>الوردية</label><select class="inp" id="ne-shift">
+        ${(d.shifts || []).map(s => `<option value="${s}">${s}</option>`).join('')}</select></div>
+      <div class="fld"><label>المرتب الأساسي</label><input class="inp num" id="ne-basic" type="number" min="1000" step="50" placeholder="12000"></div>
+      <div class="fld"><label>بدل انتقال</label><input class="inp num" id="ne-transport" type="number" min="0" step="50" value="0"></div>
+      <div class="fld"><label>بدل موبايل</label><input class="inp num" id="ne-phoneAllow" type="number" min="0" step="50" value="0"></div>
+      <div class="fld"><label>حافز</label><input class="inp num" id="ne-incentive" type="number" min="0" step="50" value="0"></div>
+      <div class="fld"><label>كلمة السر (٦ حروف على الأقل)</label><input class="inp" id="ne-password" type="password" autocomplete="new-password"></div>
+      <button class="btn btn-primary" style="margin-top:10px" onclick="createEmployee()">إضافة الموظف</button>
+    `);
+  };
+
+  window.createEmployee = async () => {
+    const v = id => (document.getElementById(id) || {}).value;
+    try {
+      const r = await api('/api/admin/employees', {
+        method: 'POST',
+        headers: { 'content-type': 'application/json', 'x-kdr-request': '1' },
+        body: JSON.stringify({
+          name: v('ne-name'), phone: v('ne-phone'), dept: v('ne-dept'), title: v('ne-title'),
+          branchId: v('ne-branch'), shift: v('ne-shift'),
+          basic: Number(v('ne-basic')), transport: Number(v('ne-transport')),
+          phoneAllow: Number(v('ne-phoneAllow')), incentive: Number(v('ne-incentive')),
+          password: v('ne-password')
+        })
+      });
+      closeDrawer();
+      toast('تمت إضافة ' + r.employee.name + ' — كود ' + r.employee.code);
+      await renderEmployees();
+    } catch (e) {
+      toast('تعذر الإضافة: ' + e.message);
     }
   };
 

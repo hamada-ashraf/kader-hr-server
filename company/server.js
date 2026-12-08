@@ -430,6 +430,186 @@ app.get('/api/employee/me', requireEmployee, (req, res) => {
   });
 });
 
+/* ---------- الإعدادات: الفروع ونطاق التسجيل وقواعد المرتبات ---------- */
+function isHm(v) {
+  return /^([01]\d|2[0-3]):[0-5]\d$/.test(String(v || '')) ? String(v) : null;
+}
+
+app.get('/api/admin/settings', apiHr, (req, res) => {
+  const rule = payroll.activeRule();
+  res.json({
+    company: company(),
+    branches: branches(),
+    rule: {
+      id: rule.row.id,
+      version: rule.row.version,
+      rev: rule.row.rev,
+      fingerprint: rule.row.fingerprint,
+      effectiveFrom: rule.row.effective_from,
+      rules: rule.rules
+    }
+  });
+});
+
+app.post('/api/admin/settings/branch', apiHr, (req, res) => {
+  const id = String(req.body.id || '').trim();
+  const b = db.prepare('SELECT * FROM branches WHERE id = ?').get(id);
+  if (!b) return res.status(404).json({ error: 'not_found', message: 'الفرع مش موجود' });
+
+  const name = String(req.body.name || '').trim().slice(0, 120) || b.name;
+  const city = String(req.body.city || '').trim().slice(0, 120) || b.city;
+  const lat = Number(req.body.lat);
+  const lng = Number(req.body.lng);
+  const radius = Math.round(Number(req.body.radius));
+  if (!Number.isFinite(lat) || Math.abs(lat) > 90) return res.status(400).json({ error: 'bad_lat', message: 'خط العرض غير صالح' });
+  if (!Number.isFinite(lng) || Math.abs(lng) > 180) return res.status(400).json({ error: 'bad_lng', message: 'خط الطول غير صالح' });
+  if (!Number.isFinite(radius) || radius < 30 || radius > 5000) {
+    return res.status(400).json({ error: 'bad_radius', message: 'نطاق التسجيل لازم يكون بين ٣٠ و٥٠٠٠ متر' });
+  }
+
+  db.prepare('UPDATE branches SET name = ?, city = ?, lat = ?, lng = ?, radius_m = ? WHERE id = ?')
+    .run(name, city, lat, lng, radius, id);
+  audit('hr:' + req.auth.hr.phone, 'settings.branch',
+    `id=${id} radius=${radius} lat=${lat} lng=${lng}`);
+  res.json({ ok: true, branch: db.prepare('SELECT * FROM branches WHERE id = ?').get(id) });
+});
+
+app.post('/api/admin/settings/rules', apiHr, (req, res) => {
+  const cur = payroll.activeRule();
+  const num = (key, min, max, label) => {
+    const v = Number(req.body[key]);
+    if (!Number.isFinite(v) || v < min || v > max) {
+      const e = new Error(label + ' لازم يكون بين ' + min + ' و' + max);
+      e.status = 400;
+      throw e;
+    }
+    return v;
+  };
+  try {
+    const shifts = Object.keys(cur.rules.shiftStart);
+    const shiftStart = {}, shiftEnd = {};
+    for (const sh of shifts) {
+      const st = isHm((req.body.shiftStart || {})[sh]);
+      const en = isHm((req.body.shiftEnd || {})[sh]);
+      if (!st || !en) {
+        return res.status(400).json({ error: 'bad_shift_time', message: 'وقت بداية ونهاية وردية ' + sh + ' لازم يكون بصيغة HH:MM' });
+      }
+      shiftStart[sh] = st;
+      shiftEnd[sh] = en;
+    }
+    const next = {
+      graceMinutes: Math.round(num('graceMinutes', 0, 120, 'سماح التأخير')),
+      workingHours: num('workingHours', 1, 24, 'ساعات العمل اليومية'),
+      overtimeFactor: num('overtimeFactor', 0.5, 5, 'معامل الوقت الإضافي'),
+      lateFactor: num('lateFactor', 0.5, 5, 'معامل خصم التأخير'),
+      absenceFactor: num('absenceFactor', 1, 5, 'معامل خصم الغياب'),
+      daysInMonth: Math.round(num('daysInMonth', 20, 31, 'أيام الشهر المحاسبية')),
+      maxDeductionPct: Math.round(num('maxDeductionPct', 0, 100, 'أقصى نسبة خصم')),
+      shiftStart,
+      shiftEnd
+    };
+    const row = payroll.saveRules(next, 'hr:' + req.auth.hr.phone);
+    audit('hr:' + req.auth.hr.phone, 'settings.rules',
+      `rule=${row.id} ${row.version}/${row.rev} fp=${row.fingerprint}`);
+    res.json({
+      ok: true,
+      rule: {
+        id: row.id, version: row.version, rev: row.rev,
+        fingerprint: row.fingerprint, effectiveFrom: row.effective_from,
+        rules: JSON.parse(row.rules_json)
+      }
+    });
+  } catch (e) {
+    if (e.status === 400) return res.status(400).json({ error: 'bad_value', message: e.message });
+    throw e;
+  }
+});
+
+/* ---------- الموظفون: إضافة موظف بكلمة سر خاصة ---------- */
+app.get('/api/admin/employees', apiHr, (req, res) => {
+  const rows = db.prepare(`SELECT e.id, e.code, e.name, e.dept, e.title, e.phone, e.shift,
+                                  e.basic_salary, e.allow_transport, e.allow_phone, e.allow_incentive,
+                                  e.status, e.hire_date, b.name AS branch_name, b.id AS branch_id
+                           FROM employees e JOIN branches b ON b.id = e.branch_id
+                           ORDER BY e.code`).all();
+  const branchesList = branches().map(b => ({ id: b.id, name: b.name, radius: b.radius_m }));
+  const rule = payroll.activeRule();
+  res.json({
+    employees: rows.map(r => ({
+      id: r.id, code: r.code, name: r.name, dept: r.dept, title: r.title, phone: r.phone,
+      shift: r.shift, basic: r.basic_salary,
+      allowances: r.allow_transport + r.allow_phone + r.allow_incentive,
+      status: r.status, hireDate: r.hire_date, branch: r.branch_name, branchId: r.branch_id
+    })),
+    branches: branchesList,
+    shifts: Object.keys(rule.rules.shiftStart)
+  });
+});
+
+app.post('/api/admin/employees', apiHr, (req, res) => {
+  const name = String(req.body.name || '').trim().slice(0, 120);
+  const phone = normalizePhone(req.body.phone);
+  const dept = String(req.body.dept || '').trim().slice(0, 80);
+  const title = String(req.body.title || '').trim().slice(0, 80);
+  const branchId = String(req.body.branchId || '').trim();
+  const shift = String(req.body.shift || '').trim();
+  const basic = Math.round(Number(req.body.basic));
+  const transport = Math.round(Number(req.body.transport || 0));
+  const phoneAllow = Math.round(Number(req.body.phoneAllow || 0));
+  const incentive = Math.round(Number(req.body.incentive || 0));
+  const password = String(req.body.password || '');
+
+  const rule = payroll.activeRule();
+  const shifts = Object.keys(rule.rules.shiftStart);
+  if (name.length < 3) return res.status(400).json({ error: 'bad_name', message: 'اسم الموظف مطلوب' });
+  if (phone.length < 8 || phone.length > 15) return res.status(400).json({ error: 'bad_phone', message: 'رقم الموبايل غير صالح' });
+  if (!db.prepare('SELECT id FROM branches WHERE id = ?').get(branchId)) {
+    return res.status(400).json({ error: 'bad_branch', message: 'اختار الفرع' });
+  }
+  if (!shifts.includes(shift)) return res.status(400).json({ error: 'bad_shift', message: 'اختار الوردية' });
+  if (!Number.isFinite(basic) || basic < 1000 || basic > 1000000) {
+    return res.status(400).json({ error: 'bad_salary', message: 'المرتب الأساسي لازم يكون بين ١٠٠٠ و١٠٠٠٠٠٠' });
+  }
+  if (password.length < 6) return res.status(400).json({ error: 'bad_password', message: 'كلمة السر لازم ٦ حروف على الأقل' });
+  if (db.prepare('SELECT id FROM employees WHERE phone = ?').get(phone)) {
+    return res.status(409).json({ error: 'phone_taken', message: 'الرقم ده مسجّل لموظف تاني' });
+  }
+
+  const codes = db.prepare('SELECT code FROM employees').all();
+  let maxN = 1030;
+  for (const c of codes) {
+    const m = /^M-(\d+)$/.exec(c.code);
+    if (m) maxN = Math.max(maxN, Number(m[1]));
+  }
+  const code = 'M-' + (maxN + 1);
+  const secret = auth.makeSecret(password);
+  const nowIso = new Date().toISOString();
+
+  const info = db.prepare(`INSERT INTO employees
+    (code, name, dept, title, branch_id, hire_date, contract, basic_salary,
+     allow_transport, allow_phone, allow_incentive, shift, status, phone,
+     password_salt, password_hash, created_at)
+    VALUES (?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?)`)
+    .run(code, name, dept || null, title || null, branchId, T.workDate(), 'دائم', basic,
+      transport, phoneAllow, incentive, shift, 'active', phone,
+      secret.salt, secret.hash, nowIso);
+
+  audit('hr:' + req.auth.hr.phone, 'employee.create', `id=${info.lastInsertRowid} code=${code} phone=${phone}`);
+  res.json({ ok: true, employee: { id: info.lastInsertRowid, code, name, phone, shift, basic } });
+});
+
+app.post('/api/admin/employees/:id/password', apiHr, (req, res) => {
+  const id = Number(req.params.id);
+  const password = String(req.body.password || '');
+  if (password.length < 6) return res.status(400).json({ error: 'bad_password', message: 'كلمة السر لازم ٦ حروف على الأقل' });
+  const emp = db.prepare('SELECT * FROM employees WHERE id = ?').get(id);
+  if (!emp) return res.status(404).json({ error: 'not_found' });
+  const secret = auth.makeSecret(password);
+  db.prepare('UPDATE employees SET password_salt = ?, password_hash = ? WHERE id = ?').run(secret.salt, secret.hash, id);
+  audit('hr:' + req.auth.hr.phone, 'employee.password', `id=${id} code=${emp.code}`);
+  res.json({ ok: true });
+});
+
 /* ---------- الطلبات: وقت إضافي أو عمل ميداني ---------- */
 const REQUEST_KINDS = ['overtime', 'field'];
 

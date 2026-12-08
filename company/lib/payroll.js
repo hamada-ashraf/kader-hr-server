@@ -35,8 +35,14 @@ function fingerprint(rules) {
 
 function ensureDefaultRule(actor = 'system') {
   const existing = db.prepare('SELECT * FROM payroll_rules ORDER BY id DESC LIMIT 1').get();
-  /* ترقية نسخة القواعد عند تغيّرها: مسيران لنفس الشهر لا يتطابقان وهما يحسبان بطريقتين */
-  if (existing && existing.version === DEFAULT_RULES.version && existing.rev === DEFAULT_RULES.rev) return existing;
+  /* لو فيه قواعد محفوظة بالفعل ومن نفس الشكل، منكتبش فوقها — الموارد البشرية هي اللي بتعدّلها.
+     بنضيف نسخة جديدة بس لو المفتاح ده ناقص (تطوير في شكل القواعد). */
+  if (existing) {
+    let saved = {};
+    try { saved = JSON.parse(existing.rules_json); } catch (e) { saved = {}; }
+    const missing = Object.keys(DEFAULT_RULES).filter(k => !(k in saved));
+    if (missing.length === 0) return existing;
+  }
   const rules = DEFAULT_RULES;
   const info = db.prepare(`INSERT INTO payroll_rules
       (version, rev, effective_from, rules_json, fingerprint, created_at, created_by)
@@ -50,6 +56,28 @@ function activeRule() {
   const row = db.prepare('SELECT * FROM payroll_rules ORDER BY id DESC LIMIT 1').get();
   if (!row) return { row: ensureDefaultRule(), rules: DEFAULT_RULES };
   return { row, rules: JSON.parse(row.rules_json) };
+}
+
+function bumpRev(rev) {
+  const m = /^v(\d+)\.(\d+)$/.exec(String(rev || ''));
+  if (!m) return 'v1.0';
+  return 'v' + m[1] + '.' + (Number(m[2]) + 1);
+}
+
+/* حفظ قواعد جديدة: نسخة جديدة متسجلة، فالمرتبات القديمة تفضل مربوطة بنسختها */
+function saveRules(nextRules, actor) {
+  const cur = activeRule();
+  const rules = Object.assign({}, cur.rules, nextRules, {
+    version: cur.row.version,
+    rev: bumpRev(cur.row.rev),
+    effectiveFrom: T.workDate()
+  });
+  const info = db.prepare(`INSERT INTO payroll_rules
+      (version, rev, effective_from, rules_json, fingerprint, created_at, created_by)
+      VALUES (?,?,?,?,?,?,?)`)
+    .run(rules.version, rules.rev, rules.effectiveFrom, JSON.stringify(rules),
+      fingerprint(rules), new Date().toISOString(), actor);
+  return db.prepare('SELECT * FROM payroll_rules WHERE id = ?').get(info.lastInsertRowid);
 }
 
 function ruleStamp(rule) {
@@ -228,6 +256,7 @@ function periods() {
 }
 
 module.exports = {
+  saveRules, bumpRev,
   DEFAULT_RULES, ensureDefaultRule, activeRule, ruleStamp, computePeriod,
   storeRun, latestRun, runById, periods, fingerprint
 };
